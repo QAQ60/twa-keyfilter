@@ -898,6 +898,19 @@ pub fn is_empty_completion(code: i64, msg: &str) -> bool {
     code == EMPTY_COMPLETION_CODE || msg.starts_with("empty completion:")
 }
 
+/// 上游偷换模型哨兵码（issue #217，定义见 `wb_sse::UPSTREAM_MODEL_DOWNGRADE_CODE`）。
+///
+/// 语义与空完成不同：空完成是「上游抽风，换号可能好」，降级是「该池对这个模型
+/// 就是不给」——换号大概率同样被降级，但**换池可能有效**（如 buddy 降级而 trae
+/// 正常），故仍走换号/跨池回退，但**不计入空完成计数**（避免把套餐限制误判成
+/// 指纹拦截），并按可重试错误上报客户端。
+pub const UPSTREAM_MODEL_DOWNGRADE_CODE: i64 = 11217;
+
+/// 判定是否「上游偷换模型」哨兵（双口径：码相等 || msg 前缀）
+pub fn is_model_downgrade(code: i64, msg: &str) -> bool {
+    code == UPSTREAM_MODEL_DOWNGRADE_CODE || msg.starts_with("上游偷换模型")
+}
+
 // ==================== 传输层掐断识别（issue #158 报错A，P2-1） ====================
 
 /// 传输层掐断哨兵码：上游 h2 RST_STREAM / 连接重置等传输层错误掐断长流。

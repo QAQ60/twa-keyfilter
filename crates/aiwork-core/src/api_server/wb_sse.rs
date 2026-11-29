@@ -42,6 +42,10 @@ pub enum WbEvent {
         usage: Option<Value>,
         /// 客户端请求 id（原样透传）
         id: String,
+        /// 上游自报的模型名（顶层 `model`）。用于检测「上游偷换模型」
+        /// （issue #217）：请求 deepseek-v4.1-flash 却被换成 hy4flash-free 时，
+        /// 网关此前毫无察觉，直接按 200 成功转发，客户端拿不到内容就无限重发。
+        model: String,
     },
     Error {
         code: i64,
@@ -221,7 +225,42 @@ fn parse_data(data: &str) -> Option<WbEvent> {
         .to_string();
     let usage = v.get("usage").filter(|u| u.is_object()).cloned();
     let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
-    Some(WbEvent::Chunk { delta, finish, usage, id })
+    // 上游自报模型（issue #217）：用于检测偷换模型，空串 = 上游未声明
+    let model = v.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string();
+    Some(WbEvent::Chunk { delta, finish, usage, id, model })
+}
+
+/// 「上游偷换模型」检测（issue #217）。
+///
+/// ## 为什么需要它
+///
+/// 2026-11-29 实测：绑 buddy 池的 key 请求 `deepseek-v4.1-flash`（x0.11），
+/// 上游实际用 `hy4flash-free`（免费）跑，且 `content` 为空、token 全耗在
+/// `reasoning_content`。上游返回的是 **HTTP 200**，网关完全不知情、照常转发，
+/// 于是客户端判定「空回复」→ 自动重发 → 每轮都空 → 无限重试。
+/// 后果：Buddy 后台出现成排重复记录，用户只看得到「积分莫名被扣」。
+///
+/// ## 判定口径（**宁可漏判，不可错杀**）
+///
+/// - 上游未声明 model（空串）⇒ **不判定**：很多上游不返回该字段，不能当降级；
+/// - 统一 canonical 归一（trim + lowercase）后相等 ⇒ 正常；
+/// - 已知别名对（如 `kimi-k3` / `kimi-k3-1`）由调用方不传别名表，故此处只做
+///   严格相等——别名在本仓目录里本就是两条独立 id，会真的路由到不同上游模型。
+///
+/// 返回 `Some(上游模型)` 表示确认降级。
+pub(crate) fn detect_model_downgrade(requested: &str, upstream: &str) -> Option<String> {
+    let up = upstream.trim();
+    if up.is_empty() {
+        return None;
+    }
+    let req = super::unified_catalog::canonical_id(requested);
+    if req.is_empty() {
+        return None;
+    }
+    if req == super::unified_catalog::canonical_id(up) {
+        return None;
+    }
+    Some(up.to_string())
 }
 
 type Sender = tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>;
@@ -298,6 +337,8 @@ pub fn stream_forward_ex(
     let mut has_content = false;
     let mut usage: Option<Value> = None;
     let mut error_info: Option<(i64, String)> = None;
+    // 上游偷换模型只判一次（issue #217）：取首个非空 model 声明后置位
+    let mut downgrade_checked = false;
 
     macro_rules! send {
         ($s:expr) => {
@@ -591,7 +632,23 @@ pub fn stream_forward_ex(
                 }
                 break;
             }
-            Some(WbEvent::Chunk { delta, finish, usage: u, id }) => {
+            Some(WbEvent::Chunk { delta, finish, usage: u, id, model: up_model }) => {
+                // 上游偷换模型检测（issue #217）：必须在**发出任何字节前**判——
+                // 一旦已向客户端流出内容，就无法再改判为降级错误（客户端已收到
+                // 不属于该模型的输出）。取首个非空声明即可判定，命中即中止转发。
+                if !downgrade_checked {
+                    downgrade_checked = true;
+                    if let Some(up) = detect_model_downgrade(model, &up_model) {
+                        let msg = format!(
+                            "上游偷换模型：请求 {model}，上游实际使用 {up}（该池对该模型不可用，\
+                             内容/计费都与请求模型不符；请改用其它模型或切换账号）"
+                        );
+                        // 未发出任何字节 ⇒ 交调用方按「可换号重试」处理（error_info
+                        // 分支），不冒充流内错误、不发 message_start
+                        error_info = Some((super::UPSTREAM_MODEL_DOWNGRADE_CODE, msg));
+                        break;
+                    }
+                }
                 if !finish.is_empty() {
                     last_finish = finish.clone();
                 }
@@ -984,6 +1041,8 @@ pub fn aggregate<L: Iterator<Item = String>>(
     let mut reasoning = String::new();
     let mut finish = String::new();
     let mut usage: Option<Value> = None;
+    // 上游自报模型与请求不符（issue #217）：命中后立即停止聚合，按降级错误上抛
+    let mut up_declared: Option<String> = None;
     // index → (id, name, args)
     let mut tools: BTreeMap<i64, (String, String, String)> = BTreeMap::new();
 
@@ -992,7 +1051,14 @@ pub fn aggregate<L: Iterator<Item = String>>(
             None => break,
             Some(WbEvent::Done) => break,
             Some(WbEvent::Error { code, msg }) => return (None, Some((code, msg))),
-            Some(WbEvent::Chunk { delta, finish: f, usage: u, .. }) => {
+            Some(WbEvent::Chunk { delta, finish: f, usage: u, model: up_model, .. }) => {
+                // 上游偷换模型检测（issue #217）：取首个非空声明，命中即中断聚合
+                if up_declared.is_none() {
+                    if let Some(up) = detect_model_downgrade(model, &up_model) {
+                        up_declared = Some(up);
+                        break;
+                    }
+                }
                 if let Some(x) = u {
                     usage = Some(x);
                 }
@@ -1040,6 +1106,19 @@ pub fn aggregate<L: Iterator<Item = String>>(
                 }
             }
         }
+    }
+
+    // 降级确认：不交付任何部分响应——上游换模型跑出来的内容不属于请求的模型
+    if let Some(up) = up_declared {
+        return (
+            None,
+            Some((
+                super::UPSTREAM_MODEL_DOWNGRADE_CODE,
+                format!(
+                    "上游偷换模型：请求 {model}，上游实际使用 {up}（该池对该模型不可用，                     内容/计费都与请求模型不符；请改用其它模型或切换账号）"
+                ),
+            )),
+        );
     }
 
     let mut message = json!({"role": "assistant", "content": content});
@@ -1767,6 +1846,70 @@ mod tests {
     }
 
     /// 缓存读 tokens 宽口径提取：主形态、别名、嵌套兜底、正值过滤
+    // ==================== 上游偷换模型检测（issue #217） ====================
+
+    /// 判定口径：大小写不敏感 + trim；上游未声明（空串）一律不判降级。
+    #[test]
+    fn detect_model_downgrade_caliber() {
+        // 真实故障形态：请求 deepseek-v4.1-flash，上游跑 hy4flash-free
+        assert_eq!(
+            detect_model_downgrade("deepseek-v4.1-flash", "hy4flash-free"),
+            Some("hy4flash-free".to_string())
+        );
+        // 大小写 / 空白差异不算降级（canonical 归一）
+        assert_eq!(detect_model_downgrade("GLM-5.3", " glm-5.3 "), None);
+        // 上游未声明 ⇒ 不判（多数上游不返回该字段，不能当降级错杀）
+        assert_eq!(detect_model_downgrade("glm-5.3", ""), None);
+        assert_eq!(detect_model_downgrade("glm-5.3", "   "), None);
+        // 请求名为空 ⇒ 无从比较，不判
+        assert_eq!(detect_model_downgrade("", "hy4flash-free"), None);
+    }
+
+    /// 聚合出口：命中降级后**不得交付部分响应**，必须上抛哨兵错误。
+    #[test]
+    fn aggregate_rejects_downgraded_model() {
+        // 上游首帧就自报 hy4flash-free，内容虽非空也不得交付
+        let sse = concat!(
+            "data: {\"id\":\"x\",\"model\":\"hy4flash-free\",\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let (resp, err) = aggregate(sse.as_bytes(), "c1", "deepseek-v4.1-flash", None);
+        assert!(resp.is_none(), "降级响应不得作为成功交付");
+        let (code, msg) = err.expect("必须上抛哨兵");
+        assert_eq!(code, super::super::UPSTREAM_MODEL_DOWNGRADE_CODE);
+        assert!(msg.contains("hy4flash-free"), "错误信息要点明上游实际模型：{msg}");
+    }
+
+    /// 模型一致时正常聚合（回归：不得把正常响应误判为降级）。
+    #[test]
+    fn aggregate_accepts_matching_model() {
+        let sse = concat!(
+            "data: {\"id\":\"x\",\"model\":\"glm-5.3\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let (resp, err) = aggregate(sse.as_bytes(), "c1", "glm-5.3", None);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(resp.unwrap()["choices"][0]["message"]["content"], "好");
+    }
+
+    /// 上游不声明 model 字段时不得误判（回归护栏）。
+    #[test]
+    fn aggregate_no_downgrade_when_upstream_omits_model() {
+        let sse = concat!(
+            "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        );
+        let (resp, err) = aggregate(sse.as_bytes(), "c1", "deepseek-v4.1-flash", None);
+        assert!(err.is_none(), "上游未声明 model 不能判降级：{err:?}");
+        assert!(resp.is_some());
+    }
+
     #[test]
     fn cached_tokens_of_wide_caliber() {
         // 主形态：WB token_usage（glm 抓包实证）

@@ -822,6 +822,12 @@ pub fn classify_wb_error(code: i64, msg: &str) -> ErrKind {
     if super::is_transport_read_err(code, msg) {
         return ErrKind::Server;
     }
+    // 上游偷换模型（issue #217）：该池对这个模型不可用，**与账号质量无关**——
+    // 归 None 不冷却账号（同 4001 口径）。若误归 Server/SoftRate，会把套餐级
+    // 限制当成账号故障，池小的时候直接饿死成 503 no healthy account
+    if super::is_model_downgrade(code, msg) {
+        return ErrKind::None;
+    }
     // 审查修复（M1）：4001/模型级豁免——模型在当前 function 下不可用是模型问题
     // 非账号问题（与 mod.rs classify_error/classify_solo_error 同口径），返回 None
     // 不冷却账号；否则单模型故障会被误判 Server 级触发整池 30 分钟熔断
@@ -2246,6 +2252,17 @@ pub(crate) fn run_wb_stream(
                                 // exhaust_message_with_transport_cut 报传输掐断而非
                                 // 误报 "no healthy account available"（与 trae 池同口径）
                                 cut_hits += 1;
+                                break;
+                            }
+                            // 上游偷换模型（issue #217）：该池对这个模型不可用。
+                            // 不计 empty_hits（那是指纹拦截归因，语义不同），
+                            // 换号继续试（跨池回退可能有效：buddy 降级而 trae 正常）
+                            if super::is_model_downgrade(code, &msg) {
+                                state.logger.log_request_ttfb(
+                                    state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
+                                    duration_ms, Some(ttfb_ms), &key_name,
+                                    &state.route_pool().name_of(win_uid), Some(&msg),
+                                );
                                 break;
                             }
                             if super::is_empty_completion(code, &msg) {
