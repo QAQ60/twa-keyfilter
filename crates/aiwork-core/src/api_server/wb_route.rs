@@ -1946,6 +1946,8 @@ pub(crate) fn run_wb_stream(
     // 判定用累计值，跨轮不重置（口径 =「累计发起过上游请求的账号次数」）。
     let mut budget_used: u32 = 0;
     let mut empty_hits: usize = 0; // 空完成计数：轮换耗尽收尾区分指纹拦截与账号耗尽
+    // 上游偷换模型计数（issue #217）：耗尽收尾区分「套餐不覆盖该模型」与「账号耗尽」
+    let mut downgrade_hits: usize = 0;
     // PR #162：传输掐断计数——全池被掐时耗尽收尾改报传输掐断而非误报无健康账号
     let mut cut_hits: usize = 0;
     let mut last_11128_sample: Option<String> = None; // 11128 诊断样本按请求去重
@@ -2018,13 +2020,14 @@ pub(crate) fn run_wb_stream(
                     // wb_template_map.json），否则维持原文案；code 保持 no_healthy_account
                     let (healthy_total, _) = state.route_pool().selectable_stats_in(None, false);
                     let (hard_credit_cnt, _) = state.route_pool().hard_credit_stats();
-                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_transport_cut(
+                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_downgrade(
                         state.pool_label(),
                         empty_hits,
                         tried.len(),
                         healthy_total,
                         hard_credit_cnt,
                         cut_hits,
+                        downgrade_hits,
                     );
                     // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导（指纹拦截）
                     // 才标记，TTL 内同池新请求直接激进起步，不再从零试探烧账号
@@ -2258,6 +2261,7 @@ pub(crate) fn run_wb_stream(
                             // 不计 empty_hits（那是指纹拦截归因，语义不同），
                             // 换号继续试（跨池回退可能有效：buddy 降级而 trae 正常）
                             if super::is_model_downgrade(code, &msg) {
+                                downgrade_hits += 1;
                                 state.logger.log_request_ttfb(
                                     state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
                                     duration_ms, Some(ttfb_ms), &key_name,
@@ -2771,6 +2775,8 @@ pub(crate) fn wb_aggregate_core(
     // 跨轮累计值判预算，否则 cut/空完成不冷却场景下无限轮换）
     let mut budget_used: u32 = 0;
     let mut empty_hits: usize = 0; // 空完成计数：轮换耗尽收尾区分指纹拦截与账号耗尽
+    // 上游偷换模型计数（issue #217）：耗尽收尾区分「套餐不覆盖该模型」与「账号耗尽」
+    let mut downgrade_hits: usize = 0;
     // PR #162：传输掐断计数（聚合侧对齐流式路径）
     let mut cut_hits: usize = 0;
     let mut last_11128_sample: Option<String> = None; // 11128 诊断样本按请求去重
@@ -2835,13 +2841,14 @@ pub(crate) fn wb_aggregate_core(
                     // 审查 P2：轮换耗尽收尾对齐 routes.rs——空完成主导 → 指纹拦截语义
                     let (healthy_total, _) = state.route_pool().selectable_stats_in(None, false);
                     let (hard_credit_cnt, _) = state.route_pool().hard_credit_stats();
-                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_transport_cut(
+                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_downgrade(
                         state.pool_label(),
                         empty_hits,
                         tried.len(),
                         healthy_total,
                         hard_credit_cnt,
                         cut_hits,
+                        downgrade_hits,
                     );
                     // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导才标记
                     super::wb_payload::mark_channel_fp_block(

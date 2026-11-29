@@ -260,7 +260,23 @@ pub(crate) fn detect_model_downgrade(requested: &str, upstream: &str) -> Option<
     if req == super::unified_catalog::canonical_id(up) {
         return None;
     }
+    // 同一模型的书写变体不算降级（实测：请求 `hy4flash-free`，上游自报
+    // `hy4-flash-free` —— 分隔符与后缀顺序不同，是同一个模型）。
+    // 归一化：去 `-`/`_`/空格 + 小写后比较；仍不等才算真降级。
+    if squash(req.as_str()) == squash(up) {
+        return None;
+    }
     Some(up.to_string())
+}
+
+/// 模型名归一（去分隔符 + 小写）：仅用于「同一模型的书写变体」比对。
+/// 注意**不能**用它决定路由——`hy4flash` 与 `hy4flash-free` 去分隔符后仍不同，
+/// 真正的不同模型不会被误并。
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' ' | '.'))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 type Sender = tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>;

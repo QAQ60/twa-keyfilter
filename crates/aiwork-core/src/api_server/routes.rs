@@ -526,11 +526,41 @@ pub(crate) fn exhaust_message_with_transport_cut(
             "TRANSPORT_CUT",
         );
     }
-    let (mut msg, tag) = exhaust_message_without_cut(pool, empty_hits, rotated, healthy_total, hard);
+    let (mut msg, tag) =
+        exhaust_message_without_cut(pool, empty_hits, rotated, healthy_total, hard, 0);
     if cut_hits > 0 && rotated > 0 {
         msg.push_str(&format!(
             "; {cut_hits} transport cut(s) across {rotated} rotated accounts (upstream connection closed mid-response, account/model agnostic — retry later or check local network/proxy)"
         ));
+    }
+    (msg, tag)
+}
+
+/// [`exhaust_message_with_transport_cut`] 的降级感知版本（issue #217）。
+///
+/// 轮换耗尽是「上游偷换模型」主导时，报「套餐不覆盖该模型」，而不是默认的
+/// 「no healthy account available」（后者会把人引去排查账号）。
+pub(crate) fn exhaust_message_with_downgrade(
+    pool: &str,
+    empty_hits: usize,
+    rotated: usize,
+    healthy_total: usize,
+    hard: usize,
+    cut_hits: usize,
+    downgrade_hits: usize,
+) -> (String, &'static str) {
+    if cut_hits > 0 && rotated > 0 && cut_hits >= rotated {
+        return (
+            format!(
+                "transport cut suspected: {cut_hits} transport cut(s) across {rotated} rotated accounts (upstream connection closed mid-response, account/model agnostic — retry later or check local network/proxy; pool={pool} healthy={healthy_total})"
+            ),
+            "TRANSPORT_CUT",
+        );
+    }
+    let (mut msg, tag) =
+        exhaust_message_without_cut(pool, empty_hits, rotated, healthy_total, hard, downgrade_hits);
+    if cut_hits > 0 && rotated > 0 {
+        msg.push_str(&format!("; {cut_hits} transport cut(s) also occurred"));
     }
     (msg, tag)
 }
@@ -541,7 +571,21 @@ fn exhaust_message_without_cut(
     rotated: usize,
     healthy_total: usize,
     hard: usize,
+    downgrade_hits: usize,
 ) -> (String, &'static str) {
+    // 上游偷换模型（issue #217）：所有轮换账号都在换模型 ⇒ 这是**套餐/模型级限制**，
+    // 与账号健康无关。不特判的话会落默认 "no healthy account available"，
+    // 把人引去排查账号（本次实测就是这样：账号 Available、积分充足，却报无健康账号）
+    if downgrade_hits > 0 && rotated > 0 && downgrade_hits >= rotated {
+        return (
+            format!(
+                "upstream model substitution: {downgrade_hits} account(s) served a different model than requested \
+                 ({pool} plan does not cover this model — account/model agnostic, switching accounts won't help); \
+                 pick another model or upgrade the plan (pool={pool} healthy={healthy_total})"
+            ),
+            "UPSTREAM_MODEL_DOWNGRADE",
+        );
+    }
     if rotated >= 2 && empty_hits * 2 > rotated {
         (
             format!(
@@ -4193,6 +4237,25 @@ mod tests {
         assert!(msg_credit.contains("credit exhausted on 2 account(s)"), "{msg_credit}");
         assert!(msg_credit.contains("1 transport cut(s) across 3 rotated accounts"), "{msg_credit}");
         assert_eq!(tag_credit, "NO_HEALTHY_ACCOUNT_CREDIT");
+    }
+
+    /// issue #217：全池都在换模型 ⇒ 必须报「套餐不覆盖该模型」，不能报无健康账号
+    /// （实测：账号 Available、积分充足，客户端却被导去排查账号）
+    #[test]
+    fn exhaust_message_reports_model_downgrade() {
+        let (msg, tag) = exhaust_message_with_downgrade("buddy", 0, 2, 2, 0, 0, 2);
+        assert_eq!(tag, "UPSTREAM_MODEL_DOWNGRADE");
+        assert!(msg.contains("model substitution"), "{msg}");
+        assert!(
+            !msg.contains("no healthy account"),
+            "不得误导为账号问题：{msg}"
+        );
+        // 仅部分账号降级 ⇒ 不吃这个分支（保留原有归因）
+        let (_, tag_part) = exhaust_message_with_downgrade("buddy", 0, 3, 3, 0, 0, 1);
+        assert_ne!(tag_part, "UPSTREAM_MODEL_DOWNGRADE");
+        // 传输掐断优先级更高（先判 cut）
+        let (_, tag_cut) = exhaust_message_with_downgrade("buddy", 0, 2, 2, 0, 2, 2);
+        assert_eq!(tag_cut, "TRANSPORT_CUT");
     }
 
     #[test]
