@@ -199,7 +199,45 @@ fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
-/// 生成上游 conversation_id（粘性绑定的第二段：客户端会话 → 上游会话）
+/// 从客户端会话键**稳定派生**上游 conversation_id（issue #218）。
+///
+/// ## 为什么必须稳定
+///
+/// `prompt_cache_key = sha256(account_uid | conv_id)`，而上游的前缀缓存按这个键
+/// 分桶。此前 `gen_conv_id()` 每次请求都取时间戳随机生成 ⇒ 缓存键每次都变 ⇒
+/// 上游视为全新会话 ⇒ **永不命中缓存**。实测（2026-11-29）：同一段 prompt 连发
+/// 三次，`prompt_cache_hit_tokens` 全部为 0、`prompt_cache_miss_tokens` 全为 98；
+/// 日账 `cached_tokens` 从 11-23 起一直是 0（单日 prompt 高达 1.34 亿 token）。
+/// 命中部分通常按 ~10% 计费，这是积分消耗的最大单项浪费。
+///
+/// ## 派生口径
+///
+/// `sha256("wb-conv|" + 会话键)` 取 32 hex，拼成 UUID 形态（上游要求该形态）。
+/// 同一段对话（会话键相同）⇒ 同一 conv_id ⇒ 同一缓存键 ⇒ 前缀可复用；
+/// 跨账号仍隔离（`prompt_cache_key` 里还混了 `account_uid`）。
+///
+/// 会话键为空（不可粘）⇒ 回落随机生成：宁可不缓存，也不能把两个无关对话
+/// 塞进同一个上游会话（会串话）。
+pub(crate) fn stable_conv_id(session_key: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let key = session_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    h.update(b"wb-conv|");
+    h.update(key.as_bytes());
+    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]
+    ))
+}
+
+/// 生成上游 conversation_id（粘性绑定的第二段：客户端会话 → 上游会话）。
+///
+/// ⚠️ **随机生成 ** 已不适合作为常规路径（缓存永不命中，issue #218）——
+/// 调用方应优先用 [`stable_conv_id`]，仅在会话键不可用时才回落到本函数。
 pub(crate) fn gen_conv_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2110,10 +2148,12 @@ pub(crate) fn run_wb_stream(
 
         // 上游会话 id：粘性命中复用，否则新生成（成功后绑定）
         let is_sticky_hit = sticky_uid.as_deref() == Some(picked.uid.as_str()) && !sticky_conv.is_empty();
+        // 粘性命中复用已有 conv_id；否则**从会话键稳定派生**（issue #218：随机
+        // conv_id ⇒ prompt_cache_key 每次都变 ⇒ 上游前缀缓存永不命中）
         let conv_id = if is_sticky_hit {
             sticky_conv.clone()
         } else {
-            gen_conv_id()
+            stable_conv_id(&sticky_key.cache_key()).unwrap_or_else(gen_conv_id)
         };
 
         let catalog = super::wb_catalog::load(&state.data_dir);
@@ -2917,7 +2957,7 @@ pub(crate) fn wb_aggregate_core(
         let conv_id = if is_sticky_hit {
             sticky_conv.clone()
         } else {
-            gen_conv_id()
+            stable_conv_id(&sticky_key.cache_key()).unwrap_or_else(gen_conv_id)
         };
 
         let catalog = super::wb_catalog::load(&state.data_dir);

@@ -126,6 +126,39 @@ impl SessionKey {
 
 /// 前 3 条消息指纹：SHA256(role1|content1|role2|content2|...) 前 6 位 hex。
 /// content 数组取 text 块拼接；空 messages → 空串（不可粘）。
+/// 指纹文本归一（issue #218）：剔除**每轮都会变**的注入内容。
+///
+/// ## 为什么
+///
+/// 客户端（如 Minis）会把 `<system-reminder>…</system-reminder>` 之类的提示
+/// 注入到 system 或首条 user 消息里，且**内容每轮不同**（时间戳、文件状态、
+/// 工具可用列表等）。而会话指纹取的是前 3 条消息——只要这些注入块参与哈希，
+/// 指纹就每轮都变 ⇒ `stable_conv_id` 每轮都变 ⇒ `prompt_cache_key` 每轮都变
+/// ⇒ 上游前缀缓存永不命中（2026-11-29 实测 `cached_tokens` 连续 7 天为 0）。
+///
+/// ## 口径
+///
+/// 整块移除 `<system-reminder>…</system-reminder>`（含未闭合的尾部），并归一
+/// 空白。**只影响指纹**，不改变转发给上游的正文——上游仍能收到完整提示。
+fn normalize_fingerprint_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(start) = rest.find("<system-reminder>") {
+        out.push_str(&rest[..start]);
+        match rest[start..].find("</system-reminder>") {
+            Some(end) => rest = &rest[start + end + "</system-reminder>".len()..],
+            // 未闭合：其后全部视为注入内容（尾部截断），不再参与哈希
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    // 空白归一：连续空白压成一个空格，去首尾
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn fingerprint_messages(body: &serde_json::Value) -> String {
     let mut norm = String::new();
     if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
@@ -142,7 +175,7 @@ pub fn fingerprint_messages(body: &serde_json::Value) -> String {
             };
             norm.push_str(role);
             norm.push('|');
-            norm.push_str(content.trim());
+            norm.push_str(normalize_fingerprint_text(content.trim()));
             norm.push('|');
         }
     }
@@ -479,7 +512,7 @@ fn fingerprint_probe(msgs: &[ProbeMessage]) -> String {
     for m in msgs {
         norm.push_str(m.role.as_deref().unwrap_or(""));
         norm.push('|');
-        norm.push_str(probe_content_text(&m.content).trim());
+        norm.push_str(&normalize_fingerprint_text(probe_content_text(&m.content).trim()));
         norm.push('|');
     }
     fingerprint_hex(&norm)
@@ -982,5 +1015,51 @@ mod tests {
             })
             .unwrap_or(false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ==================== 指纹稳定性（issue #218：缓存命中的前提） ====================
+
+    /// `<system-reminder>` 每轮内容不同，但**不得**影响会话指纹。
+    #[test]
+    fn fingerprint_ignores_mutating_system_reminder() {
+        let a = serde_json::json!({"messages":[
+            {"role":"system","content":"<system-reminder>Now: 10:00:01 状态A</system-reminder>你是一个助手。"},
+            {"role":"user","content":"帮我看下这个文件"}
+        ]});
+        let b = serde_json::json!({"messages":[
+            {"role":"system","content":"<system-reminder>Now: 10:07:33 状态B</system-reminder>你是一个助手。"},
+            {"role":"user","content":"帮我看下这个文件"}
+        ]});
+        assert_eq!(
+            fingerprint_messages(&a),
+            fingerprint_messages(&b),
+            "注入块变化不得改变指纹（否则缓存键每轮都变）"
+        );
+    }
+
+    /// 真实用户内容变化**必须**改变指纹（不能过度归一导致串会话）。
+    #[test]
+    fn fingerprint_still_reacts_to_real_content() {
+        let a = serde_json::json!({"messages":[{"role":"user","content":"问题 A"}]});
+        let b = serde_json::json!({"messages":[{"role":"user","content":"问题 B"}]});
+        assert_ne!(fingerprint_messages(&a), fingerprint_messages(&b));
+    }
+
+    /// 未闭合的 `<system-reminder>`（尾部截断）也按注入内容剔除。
+    #[test]
+    fn fingerprint_handles_unclosed_reminder() {
+        let a = serde_json::json!({"messages":[{"role":"user","content":"正文<system-reminder>尾部一堆变化内容"}]});
+        let b = serde_json::json!({"messages":[{"role":"user","content":"正文"}]});
+        assert_eq!(fingerprint_messages(&a), fingerprint_messages(&b));
+    }
+
+    /// 显式 conversation_id 不受注入影响（它本就是稳定键）。
+    #[test]
+    fn explicit_key_stable_regardless_of_content() {
+        let k = SessionKey::from_body(&serde_json::json!({
+            "conversation_id":"sess-1",
+            "messages":[{"role":"user","content":"任意"}]
+        }));
+        assert_eq!(k.cache_key(), "cid:sess-1");
     }
 }
