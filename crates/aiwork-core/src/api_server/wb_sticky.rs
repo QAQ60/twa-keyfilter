@@ -175,7 +175,7 @@ pub fn fingerprint_messages(body: &serde_json::Value) -> String {
             };
             norm.push_str(role);
             norm.push('|');
-            norm.push_str(normalize_fingerprint_text(content.trim()));
+            norm.push_str(&normalize_fingerprint_text(content.trim()));
             norm.push('|');
         }
     }
