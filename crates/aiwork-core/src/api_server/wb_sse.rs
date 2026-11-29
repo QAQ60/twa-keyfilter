@@ -1869,13 +1869,13 @@ mod tests {
     #[test]
     fn aggregate_rejects_downgraded_model() {
         // 上游首帧就自报 hy4flash-free，内容虽非空也不得交付
-        let sse = concat!(
-            "data: {\"id\":\"x\",\"model\":\"hy4flash-free\",\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n",
-            "\n",
-            "data: [DONE]\n",
-            "\n",
-        );
-        let (resp, err) = aggregate(sse.as_bytes(), "c1", "deepseek-v4.1-flash", None);
+        let src = lines(&[
+            "data: {\"id\":\"x\",\"model\":\"hy4flash-free\",\"choices\":[{\"delta\":{\"content\":\"你\"}}]}",
+            "",
+            "data: [DONE]",
+            "",
+        ]);
+        let (resp, err) = aggregate(src, "c1", "deepseek-v4.1-flash", None);
         assert!(resp.is_none(), "降级响应不得作为成功交付");
         let (code, msg) = err.expect("必须上抛哨兵");
         assert_eq!(code, super::super::UPSTREAM_MODEL_DOWNGRADE_CODE);
@@ -1885,13 +1885,13 @@ mod tests {
     /// 模型一致时正常聚合（回归：不得把正常响应误判为降级）。
     #[test]
     fn aggregate_accepts_matching_model() {
-        let sse = concat!(
-            "data: {\"id\":\"x\",\"model\":\"glm-5.3\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n",
-            "\n",
-            "data: [DONE]\n",
-            "\n",
-        );
-        let (resp, err) = aggregate(sse.as_bytes(), "c1", "glm-5.3", None);
+        let src = lines(&[
+            "data: {\"id\":\"x\",\"model\":\"glm-5.3\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}",
+            "",
+            "data: [DONE]",
+            "",
+        ]);
+        let (resp, err) = aggregate(src, "c1", "glm-5.3", None);
         assert!(err.is_none(), "{err:?}");
         assert_eq!(resp.unwrap()["choices"][0]["message"]["content"], "好");
     }
@@ -1899,13 +1899,13 @@ mod tests {
     /// 上游不声明 model 字段时不得误判（回归护栏）。
     #[test]
     fn aggregate_no_downgrade_when_upstream_omits_model() {
-        let sse = concat!(
-            "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n",
-            "\n",
-            "data: [DONE]\n",
-            "\n",
-        );
-        let (resp, err) = aggregate(sse.as_bytes(), "c1", "deepseek-v4.1-flash", None);
+        let src = lines(&[
+            "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}",
+            "",
+            "data: [DONE]",
+            "",
+        ]);
+        let (resp, err) = aggregate(src, "c1", "deepseek-v4.1-flash", None);
         assert!(err.is_none(), "上游未声明 model 不能判降级：{err:?}");
         assert!(resp.is_some());
     }
