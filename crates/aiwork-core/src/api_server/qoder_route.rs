@@ -2843,7 +2843,9 @@ mod tests {
         let lines = vec![format!("data: {envelope}"), String::new()].into_iter();
         let translated =
             qoder_upstream::QoderTranslate::new(lines, slot.clone(), "chatcmpl-t", "m");
-        let (resp, error) = wb_sse::aggregate(translated, "chatcmpl-t", "test-model", None);
+        // 模型名与 translate 注入值一致（issue #217 起 aggregate 校验上游自报模型，
+        // 不一致会先判「偷换模型」而掩盖本测试要验证的「信封解码错误」分支）
+        let (resp, error) = wb_sse::aggregate(translated, "chatcmpl-t", "m", None);
         assert!(resp.is_none() && error.is_some(), "信封错误应落解码错误分支");
         let meta = slot.lock().unwrap().clone();
         meta
