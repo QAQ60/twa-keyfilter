@@ -135,9 +135,20 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
         ),
     );
 
-    // 逐账号诊断：哪些会被加入池，哪些会被跳过及原因
-    let enabled_set: std::collections::HashSet<&str> =
-        pool_file.enabled_uids.iter().map(|s| s.as_str()).collect();
+    // 逐账号诊断：哪些会被加入池，哪些会被跳过及原因。
+    // 空白名单 = fail-open 全量入池（与 sync_from_accounts 同语义，避免日志说
+    // 「not_in_enabled_list」而实际账号就在池里）
+    let enabled_set: Option<std::collections::HashSet<&str>> = if pool_file.enabled_uids.is_empty() {
+        None
+    } else {
+        Some(
+            pool_file
+                .enabled_uids
+                .iter()
+                .map(|s| s.as_str())
+                .collect(),
+        )
+    };
     let group_filter: Option<std::collections::HashSet<&str>> = if pool_file.group_ids.is_empty() {
         None
     } else {
@@ -146,7 +157,7 @@ pub fn build_shared(state: &AppState) -> Arc<ApiSharedState> {
     for a in &accounts.accounts {
         let uid = a.user_id.as_deref().unwrap_or("(none)");
         let name = &a.name;
-        if !enabled_set.contains(uid) {
+        if enabled_set.as_ref().is_some_and(|s| !s.contains(uid)) {
             fs_utils::app_log(
                 &state.data_dir,
                 &format!("  账号池跳过: name={} uid={} reason=not_in_enabled_list", name, uid),

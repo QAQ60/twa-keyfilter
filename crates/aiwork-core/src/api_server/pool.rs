@@ -562,7 +562,10 @@ impl ApiPool {
         (earliest, total)
     }
 
-    /// 从已有账号文件同步池：只加入 enabled_uids 中的账号；
+    /// 从已有账号文件同步池：`enabled_uids` 非空时只加入其中的账号；
+    /// **空 = fail-open 全量入池**（与 Qoder/Buddy 池 `effective_*_uids` 同语义）。
+    /// 修复：原实现空集合会让 `contains` 恒 false → 整个池被清空 →
+    /// Trae 池恒空、所有绑定 trae 的请求静默回退 buddy（issue: 空白名单清池）。
     /// group_ids 非空时仅纳入所选分组的账号（未分组账号不参与，T10）
     #[allow(clippy::too_many_arguments)]
     pub fn sync_from_accounts(
@@ -579,7 +582,14 @@ impl ApiPool {
     ) {
         let mut entries = safe_lock(&self.entries);
         entries.clear();
-        let enabled: HashSet<&str> = enabled_uids.iter().map(|s| s.as_str()).collect();
+        // 空白名单 = fail-open 全量入池（对齐 Qoder/Buddy 的 effective_*_uids 语义）。
+        // 原实现用空 HashSet 做 contains 判定，恒为 false ⇒ 池被清空，
+        // 导致「未配置白名单」的部署 Trae 池恒空、绑定 trae 的请求静默回退 buddy。
+        let enabled: Option<HashSet<&str>> = if enabled_uids.is_empty() {
+            None
+        } else {
+            Some(enabled_uids.iter().map(|s| s.as_str()).collect())
+        };
         let group_filter: Option<HashSet<&str>> = if group_ids.is_empty() {
             None
         } else {
@@ -587,8 +597,10 @@ impl ApiPool {
         };
         for a in accounts {
             if let Some(uid) = &a.user_id {
-                if !enabled.contains(uid.as_str()) {
-                    continue;
+                if let Some(filter) = &enabled {
+                    if !filter.contains(uid.as_str()) {
+                        continue;
+                    }
                 }
                 if let Some(filter) = &group_filter {
                     let in_group = membership
@@ -2426,6 +2438,53 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(pool.count(), 2);
+    }
+
+    #[test]
+    fn empty_enabled_list_is_fail_open() {
+        // 空白名单 = 全量入池（对齐 Qoder/Buddy effective_*_uids 语义）。
+        // 回归：原实现空集合使 contains 恒 false，整个池被清空 ⇒
+        // Trae 池恒空、绑定 trae 的请求静默回退 buddy（积分被另一池吞掉）。
+        let pool = ApiPool::new();
+        let accounts = vec![acct("A", "uid_a"), acct("B", "uid_b")];
+        pool.sync_from_accounts(
+            &accounts,
+            &[], // 空白名单
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(pool.count(), 2, "空白名单应全量入池，而非清空");
+        assert!(pool.has_selectable(), "空白名单下账号应可选");
+    }
+
+    #[test]
+    fn non_empty_enabled_list_still_filters() {
+        // 非空白名单仍严格过滤（fail-open 只对空生效，不能变成「白名单失效」）
+        let pool = ApiPool::new();
+        let accounts = vec![acct("A", "uid_a"), acct("B", "uid_b")];
+        pool.sync_from_accounts(
+            &accounts,
+            &["uid_a".to_string()],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(pool.count(), 1);
+        assert_eq!(
+            pool.pick_excluding_constrained(&HashSet::new(), None, None)
+                .unwrap()
+                .uid,
+            "uid_a"
+        );
     }
 
     // ==================== F-78 批次 3 refresh_token 失效联动 ====================
