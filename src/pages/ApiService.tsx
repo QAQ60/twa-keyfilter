@@ -556,7 +556,7 @@ export default function ApiService() {
       </div>
 
       {/* 池指标行 */}
-      <div className="mt-5 grid grid-cols-3 gap-3">
+      <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <StatCard
           label="可用账号数"
           value={availableCount}
@@ -1241,7 +1241,7 @@ export default function ApiService() {
         <p className="mb-3 text-xs text-slate-400 dark:text-zinc-500">
           人工维护为最高优先级（L1），官网同步不覆盖；<b>留空 = 未设置</b>，交由下层自动来源兜底。
         </p>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
             <label className="mb-1 block text-xs text-slate-500 dark:text-zinc-400">展示名</label>
             <input

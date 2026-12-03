@@ -24,9 +24,13 @@ export default function Toaster() {
 
   return (
     <div
-      className="pointer-events-none fixed bottom-4 right-4 z-[60] flex w-80 flex-col gap-2"
+      // 手机：左右各留 1rem、抬高避开浏览器底栏；桌面：右下角固定 20rem 宽
+      className="pointer-events-none fixed bottom-4 left-4 right-4 z-[60] flex flex-col gap-2 sm:left-auto sm:right-4 sm:bottom-4 sm:w-80"
       // 内联 z-index 兜底：任意值类 z-[60] 一旦未生成，toast 会被弹窗遮罩（z-50）盖住
-      style={{ zIndex: 60 }}
+      style={{
+        zIndex: 60,
+        bottom: 'calc(env(safe-area-inset-bottom, 0px) + 5.5rem)',
+      }}
     >
       {toasts.map((t) => {
         const Icon = iconMap[t.kind];
@@ -39,7 +43,7 @@ export default function Toaster() {
             )}
           >
             <Icon size={16} className="mt-0.5 shrink-0" />
-            <span className="flex-1 break-words">{t.msg}</span>
+            <span className="min-w-0 flex-1 break-words">{t.msg}</span>
             <button
               onClick={() => dismiss(t.id)}
               className="shrink-0 opacity-60 hover:opacity-100"

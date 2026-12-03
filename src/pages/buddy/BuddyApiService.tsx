@@ -481,7 +481,7 @@ export default function BuddyApiService() {
       </div>
 
       {/* 池指标行 */}
-      <div className="mt-4 grid grid-cols-3 gap-3">
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <StatCard
           label="健康账号"
           value={healthyCount}
@@ -503,9 +503,9 @@ export default function BuddyApiService() {
       </div>
 
       {/* 左列：账号池选择 + 资源开关与调度参数（合并面板）｜右列：模型目录（Buddy），同行两列各占 1/2 */}
-      <div className="mt-4 grid grid-cols-12 items-start gap-4">
+      <div className="mt-4 grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
         {/* 左列：账号池选择（上）+ 资源开关与调度参数（下）合并面板，共用右上角「保存」（随 poolSet 一并落盘） */}
-        <div className="col-span-6">
+        <div className="lg:col-span-6">
           <div className="card p-4">
             {/* 面板头＝账号池选择；「保存」位于面板整体右上角，一次保存账号池选择/资源开关/调度参数 */}
             <div className="mb-3 flex items-center justify-between gap-2">
@@ -874,7 +874,7 @@ export default function BuddyApiService() {
         </div>
 
         {/* 右列：模型目录（Buddy） */}
-        <div className="col-span-6">
+        <div className="lg:col-span-6">
           {/* 同步官网模型（Buddy）卡（现有目录同步能力保留） */}
           <div className="card p-4">
             <div className="mb-3 flex items-center justify-between">

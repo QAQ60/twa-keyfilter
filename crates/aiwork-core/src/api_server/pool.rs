@@ -1389,6 +1389,32 @@ impl ApiPool {
         self.selectable_stats_in(allowed, skip_credit_filters).1 > 0
     }
 
+    /// 积分维度被排除但账号级状态健康的账号数（诊断归因，issue #237）。
+    ///
+    /// 调度预检 `has_selectable_in(allowed, false)` = false 时存在两种根因，
+    /// 用户动作不同，须可区分：
+    /// ① 账号级状态不健康（冷却/禁用/熔断）——查账号状态或等待冷却；
+    /// ② 账号健康但被积分维度过滤整池排除（零积分 / 积分过期 / 低于
+    ///    「账号保持剩余积分」阈值，含预估余额暂停）——调低阈值或补积分。
+    /// 本方法返回 ② 的计数：healthy（含白名单过滤）且未通过 `selectable`
+    /// 标准口径（skip_credit_filters=false）即为积分维度排除——tried 传空集
+    /// （预检场景无 tried 概念），healthy 与 selectable 之间只剩积分过滤闸门，
+    /// 口径与调度预检严格同源、不会漂移。
+    pub fn credit_blocked_stats_in(&self, allowed: Option<&HashSet<String>>) -> usize {
+        let entries = safe_lock(&self.entries);
+        let now = now_ts();
+        let reserve = self.reserve_credits();
+        let tried = HashSet::new();
+        entries
+            .values()
+            .filter(|e| {
+                e.healthy(now)
+                    && allowed.map_or(true, |a| a.contains(&e.uid))
+                    && !selectable(e, &tried, now, reserve, false)
+            })
+            .count()
+    }
+
     /// 可选账号统计（诊断用，issue #29）：返回 (池内可选总数, 白名单内可选数)。
     /// `allowed` 语义同 has_selectable_in（None = 不限）；供 NoHealthy 错误
     /// 消息携带「池健康数 / 白名单命中数」，帮助用户自查 Key 约束配置

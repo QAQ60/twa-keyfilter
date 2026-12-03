@@ -866,7 +866,7 @@ export default function BuddyAiCredits() {
       <>
         {/* ① 账号积分明细（含积分包个数 / 最近到期，对齐国内 ExpiryTab 表结构） */}
         <div className="card mt-4 overflow-x-auto p-4">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex items-center justify-between overflow-x-auto">
             <span className="text-sm font-medium">账号积分明细</span>
             <span className="text-[11px] text-slate-400">积分包个数只计剩余 &gt; 0 的包（刷新数据后更新）</span>
           </div>
@@ -1111,7 +1111,7 @@ export default function BuddyAiCredits() {
         {loading && accounts === null ? (
           <div className="py-10 text-center text-sm text-slate-400">加载中…</div>
         ) : listF.length === 0 ? (
-          <div className="flex h-40 items-center justify-center text-sm text-slate-400">
+          <div className="flex h-40 items-center justify-center text-sm text-slate-400 overflow-x-auto">
             {/* 审查修复（M9 同款）：引导文案与账号管理页实际按钮实名对齐
                 （「扫码登录/导入凭证」均非该页按钮名，用户照提示找不到入口） */}
             {list.length === 0

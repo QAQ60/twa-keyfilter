@@ -438,7 +438,7 @@ export default function BuddyAiApiService() {
       </div>
 
       {/* 池指标三卡（对齐国内 grid-cols-3） */}
-      <div className="mt-4 grid grid-cols-3 gap-3">
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <StatCard
           label="健康账号"
           value={dispatchable.length}

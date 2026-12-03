@@ -523,10 +523,9 @@ export default function ApiKeysManager({
         </span>
       </div>
 
-      {/* 新增表单（单行紧凑布局：Key 值定宽不占满，资源池按钮自适应，不折叠换行；
-          窄窗口横向滚动兜底，不裁剪控件） */}
-      <div className="mb-3 flex flex-nowrap items-end gap-2 overflow-x-auto rounded-lg bg-slate-50 p-3 dark:bg-zinc-800/50">
-        <div className="w-32 shrink-0">
+      {/* 新增表单：桌面单行紧凑；手机自动换行（不再靠横向滚动，避免控件被挤出视口） */}
+      <div className="mb-3 flex flex-wrap items-end gap-2 rounded-lg bg-slate-50 p-3 dark:bg-zinc-800/50">
+        <div className="w-full shrink-0 sm:w-32">
           <label className="mb-1 block text-xs text-slate-500 dark:text-zinc-400">名称</label>
           <input
             className="input"
@@ -535,7 +534,7 @@ export default function ApiKeysManager({
             onChange={(e) => setNewKeyName(e.target.value)}
           />
         </div>
-        <div className="w-64 shrink-0">
+        <div className="w-full shrink-0 sm:w-64">
           <label className="mb-1 block text-xs text-slate-500 dark:text-zinc-400">Key 值</label>
           <input
             className="input font-mono text-xs"
@@ -551,7 +550,7 @@ export default function ApiKeysManager({
           <RefreshCw size={13} />
           重新生成
         </button>
-        <div className="w-32 shrink-0">
+        <div className="w-full shrink-0 sm:w-32">
           <label
             className="mb-1 block text-xs text-slate-500 dark:text-zinc-400"
             title="每日请求次数上限，0 = 不限"
@@ -568,10 +567,10 @@ export default function ApiKeysManager({
           />
         </div>
         <div className="shrink-0">
-          <label className="mb-1 block whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
+          <label className="mb-1 block text-xs text-slate-500 dark:text-zinc-400">
             资源池<span className="ml-1 font-normal text-slate-400">（优先走所选池）</span>
           </label>
-          <div className="flex gap-1">
+          <div className="flex flex-wrap gap-1">
             {[
               { key: '', label: '全局', title: '不绑定，按系统策略选池' },
               { key: 'trae', label: 'Trae', title: '优先走 Trae，异常可回退' },
@@ -636,7 +635,131 @@ export default function ApiKeysManager({
             : '暂无 Key — 请求将被拒绝；请添加并启用 Key，或关闭鉴权'}
         </p>
       ) : (
-        <div className="overflow-x-auto">
+        <>
+          {/* 手机端（<768px）：卡片式布局，操作按钮始终可见，无需横向滚动 */}
+          <div className="space-y-2 md:hidden">
+            {apiKeys.map((k) => {
+              const exhausted = k.daily_limit > 0 && k.used_today >= k.daily_limit;
+              const kt = todayKeyTokens.get(k.id);
+              const ktTotal = kt ? kt.prompt + kt.completion : 0;
+              return (
+                <div
+                  key={k.id}
+                  className="rounded-lg border border-slate-200 p-3 dark:border-zinc-700"
+                >
+                  {/* 第一行：名称 + 状态 */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="min-w-0 break-all font-medium text-slate-700 dark:text-zinc-200">
+                      {k.name}
+                    </span>
+                    {k.enabled ? <Badge tone="green">启用中</Badge> : <Badge tone="slate">已禁用</Badge>}
+                  </div>
+
+                  {/* 第二行：Key 值 */}
+                  <div className="mt-1 break-all font-mono text-xs text-slate-500 dark:text-zinc-400">
+                    {maskApiKey(k.key)}
+                  </div>
+
+                  {/* 第三行：限额 / 用量 */}
+                  <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
+                    <label className="flex items-center gap-1 text-slate-500 dark:text-zinc-400">
+                      日限额
+                      <input
+                        type="number"
+                        min={0}
+                        className="input !w-20 !px-2 !py-1 text-xs"
+                        defaultValue={k.daily_limit}
+                        onBlur={(e) => {
+                          const raw = e.target.value.trim();
+                          if (!/^\d+$/.test(raw)) {
+                            e.target.value = String(k.daily_limit);
+                            toast('error', '日限额需为非负整数，已还原原值');
+                            return;
+                          }
+                          const input = e.target;
+                          updateKeyLimit(k.id, parseInt(raw, 10), () => {
+                            input.value = String(k.daily_limit);
+                          });
+                        }}
+                        title="0 表示不限；失焦自动保存"
+                      />
+                    </label>
+                    <span
+                      className={
+                        'tabular-nums ' +
+                        (exhausted
+                          ? 'font-semibold text-amber-600 dark:text-amber-400'
+                          : 'text-slate-500 dark:text-zinc-400')
+                      }
+                    >
+                      今日 {k.used_today}
+                      {k.daily_limit > 0 ? ` / ${k.daily_limit}` : ''} 次
+                      {ktTotal > 0 && ` · ${fmtTokens(ktTotal)} tok`}
+                    </span>
+                  </div>
+
+                  {/* 第四行：调度与绑定徽标 */}
+                  <div className="mt-2 flex flex-wrap items-center gap-1">
+                    {(k.schedule_mode || 'expire_first') === 'dedicated' ? (
+                      <Badge tone="violet">专一</Badge>
+                    ) : (
+                      <Badge tone="slate">临期优先</Badge>
+                    )}
+                    {k.bind_pool === 'trae' && <Badge tone="blue">Trae 池</Badge>}
+                    {k.bind_pool === 'buddy' && <Badge tone="green">Buddy 池</Badge>}
+                    {k.bind_pool === 'buddy-ai' && <Badge tone="cyan">BuddyAI 国际池</Badge>}
+                    {k.bind_pool === 'qoder' && <Badge tone="violet">Qoder 池</Badge>}
+                    {k.bind_pool === 'qoder' && qoderEnabled === false && <Badge tone="amber">上游未启用</Badge>}
+                    {k.bind_pool === 'buddy-ai' && buddyAiEnabled === false && <Badge tone="amber">上游未启用</Badge>}
+                    {k.allowed_accounts.length > 0 && (
+                      <span className="text-xs text-slate-400">限{k.allowed_accounts.length}账号</span>
+                    )}
+                  </div>
+
+                  {/* 第五行：操作按钮（始终可见） */}
+                  <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-slate-100 pt-2 dark:border-zinc-800">
+                    <button
+                      className="btn-ghost !p-1.5"
+                      title={k.enabled ? '禁用' : '启用'}
+                      onClick={() => toggleKey(k.id)}
+                      disabled={keysSaving}
+                    >
+                      <Power size={14} className={k.enabled ? 'text-emerald-500' : 'text-slate-400'} />
+                    </button>
+                    <button
+                      className="btn-ghost !p-1.5"
+                      title={copiedId === k.id ? '已复制' : '复制完整 Key'}
+                      onClick={() => void copyKeyValue(k)}
+                    >
+                      {copiedId === k.id ? (
+                        <Check size={14} className="text-emerald-500" />
+                      ) : (
+                        <Copy size={14} />
+                      )}
+                    </button>
+                    <button
+                      className="btn-ghost !p-1.5"
+                      title="调度配置（限定上游 / 专一 / 临期优先）"
+                      onClick={() => openKeyEdit(k)}
+                    >
+                      <Route size={14} />
+                    </button>
+                    <button
+                      className="btn-ghost !p-1.5"
+                      title="删除"
+                      onClick={() => deleteKey(k)}
+                      disabled={keysSaving}
+                    >
+                      <Trash2 size={14} className="text-rose-500" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 桌面端（≥768px）：表格 */}
+          <div className="hidden overflow-x-auto md:block">
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-left text-xs text-slate-500 dark:border-zinc-700 dark:text-zinc-400">
@@ -801,7 +924,8 @@ export default function ApiKeysManager({
               })}
             </tbody>
           </table>
-        </div>
+          </div>
+        </>
       )}
 
       {/* 子 Key 调度配置弹框（F-35：限定上游 + 专一/临期优先 + 按日统计） */}

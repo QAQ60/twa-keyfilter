@@ -545,7 +545,7 @@ export default function BuddyAiAccounts() {
             hint="点击「OAuth登录」完成 workbuddy.ai 授权自动入池；也可「导入账号」导入账号池 JSON"
           />
         ) : filteredAccounts.length === 0 ? (
-          <div className="flex h-32 items-center justify-center text-sm text-slate-400">当前分组下无账号。</div>
+          <div className="flex h-32 items-center justify-center text-sm text-slate-400 overflow-x-auto">当前分组下无账号。</div>
         ) : (
           <>
           <table className="w-full min-w-[1080px] text-sm">

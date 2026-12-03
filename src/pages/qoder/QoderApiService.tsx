@@ -385,7 +385,7 @@ export default function QoderApiService() {
       </div>
 
       {/* 池指标行 */}
-      <div className="mt-4 grid grid-cols-3 gap-3">
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
         <StatCard
           label="健康账号"
           value={healthyCount}
@@ -407,9 +407,9 @@ export default function QoderApiService() {
       </div>
 
       {/* 左列：账号池选择 + 资源开关与调度参数（合并面板）｜右列：模型目录（Qoder），同行两列各占 1/2（Buddy 同构） */}
-      <div className="mt-4 grid grid-cols-12 items-start gap-4">
+      <div className="mt-4 grid grid-cols-1 items-start gap-4 lg:grid-cols-12">
         {/* 左列：账号池选择（上）+ 资源开关与调度参数（下）合并面板，共用右上角「保存」 */}
-        <div className="col-span-6">
+        <div className="lg:col-span-6">
           <div className="card p-4">
             {/* 面板头＝账号池选择；「保存」位于面板整体右上角，一次保存账号池选择/资源开关/调度参数 */}
             <div className="mb-3 flex items-center justify-between gap-2">
@@ -765,7 +765,7 @@ export default function QoderApiService() {
         </div>
 
         {/* 右列：模型目录（Qoder 源，统一目录聚合实时派生） */}
-        <div className="col-span-6">
+        <div className="lg:col-span-6">
           <div className="card p-4">
             <div className="mb-3 flex items-center justify-between">
               <div className="flex items-center gap-2">

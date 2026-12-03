@@ -179,3 +179,139 @@ html.dark a:focus-visible {
     @apply transition-colors hover:bg-slate-50/80 dark:hover:bg-zinc-800/40;
   }
 }
+
+/* ============================================================
+   移动端适配（< 768px）
+   目的：桌面端既定布局不变，窄屏下消除挤压/溢出/竖排。
+   ============================================================ */
+@media (max-width: 767px) {
+  /* 1) 表格一律可在其容器内横向滚动，绝不撑破页面 */
+  .card:has(table),
+  div:has(> table),
+  div:has(> div > table) {
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    max-width: 100%;
+  }
+  table {
+    max-width: none;
+  }
+
+  /* 2) 顶部横向 Tab：横向滚动，禁止逐字换行 */
+  .flex.items-center.gap-1.border-b {
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+  }
+  .flex.items-center.gap-1.border-b > button {
+    flex: 0 0 auto;
+    white-space: nowrap;
+    word-break: keep-all;
+    padding-left: 0.7rem;
+    padding-right: 0.7rem;
+    font-size: 13px;
+  }
+
+  /* 3) 卡片内的 flex 行允许换行，子项可收缩 */
+  .card .flex.items-center.gap-2,
+  .card .mb-1.flex.items-center.gap-2,
+  .card .flex.items-center.gap-1 {
+    flex-wrap: wrap;
+  }
+  .card .flex.items-center.gap-2 > *,
+  .card .mb-1.flex.items-center.gap-2 > *,
+  .card .flex.items-center.gap-1 > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  /* 按钮组：小屏自动换行，不挤出右边界 */
+  .flex:has(> .btn-outline),
+  .flex:has(> .btn-primary),
+  .flex:has(> .btn-ghost) {
+    flex-wrap: wrap;
+    row-gap: 0.5rem;
+  }
+  .btn-outline, .btn-primary, .btn-ghost {
+    max-width: 100%;
+  }
+  /* 卡片本身允许横向内容滚动，不外溢 */
+  .card { max-width: 100%; min-width: 0; }
+
+  /* flex 行允许换行，但绝不给文字节点 min-width:fit-content
+     （那会把长段落撑出容器，导致整页横向溢出） */
+  .flex > p, .flex > span:not(.truncate) {
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+  /* 带图标的标题行：图标不参与收缩 */
+  .card .flex.items-center.gap-2 > svg,
+  .card .mb-1.flex.items-center.gap-2 > svg {
+    flex: 0 0 auto;
+  }
+
+  /* 4) 单选/复选框 label：圆点与文字同行（文字可能是裸文本节点） */
+  label:has(input[type="radio"]),
+  label:has(input[type="checkbox"]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 0.5rem;
+    row-gap: 0.1rem;
+  }
+  label:has(input[type="radio"]) > input,
+  label:has(input[type="checkbox"]) > input {
+    flex: 0 0 auto;
+    margin: 0;
+  }
+  label:has(input[type="radio"]) > span,
+  label:has(input[type="checkbox"]) > span {
+    flex: 1 1 100%;
+    min-width: 0;
+    margin-left: 1.25rem;
+  }
+
+  /* 5) 长文本、代码块不撑破容器 */
+  pre, code { max-width: 100%; overflow-x: auto; }
+  img, svg { max-width: 100%; }
+
+  /* 6) 固定宽度表单控件在窄屏放开 */
+  input.w-32, input.w-40, input.w-44, input.w-48, input.w-56, input.w-64,
+  select.w-32, select.w-40, select.w-44, select.w-48, select.w-56, select.w-64 {
+    width: 100%;
+    max-width: 100%;
+  }
+  /* select 选项文本再长也不撑宽 */
+  select { max-width: 100%; }
+
+  /* 7) 弹窗内部纵向可滚，高度不超出视口 */
+  .fixed.inset-0.z-50 {
+    overflow-y: auto;
+    align-items: flex-start;
+    padding-top: 1rem;
+  }
+  .fixed.inset-0.z-50 > .card,
+  .fixed.inset-0.z-50 .card.relative {
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
+  }
+
+  /* 8) 平板区间取消 1280px 最小宽度（避免侧栏+空白横向拖动） */
+  :root { --app-min-width: 100%; }
+}
+
+/* 9) Toast：居中 + 抬高，避开手机浏览器底栏 */
+@media (max-width: 767px) {
+  [class*="pointer-events-none"][class*="fixed"][class*="bottom-"] {
+    left: 50%;
+    right: auto;
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 5.5rem);
+    transform: translateX(-50%);
+    width: calc(100vw - 2rem);
+    max-width: 22rem;
+  }
+}
+
+@media (min-width: 768px) and (max-width: 1279px) {
+  :root { --app-min-width: 100%; }
+}

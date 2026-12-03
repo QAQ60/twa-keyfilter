@@ -122,10 +122,10 @@ function SystemLogsTab() {
             <EmptyState icon={<Trash2 size={28} />} title="暂无日志" hint="尝试调整类型与关键字后查询。" />
           ) : (
             logs.map((l, i) => (
-              <div key={i} className="flex gap-2 border-b border-slate-200 py-1 dark:border-zinc-800">
+              <div key={i} className="flex flex-wrap gap-x-2 gap-y-0.5 border-b border-slate-200 py-1 dark:border-zinc-800">
                 <span className="shrink-0 font-mono text-slate-400">{l.time}</span>
                 <span className={`shrink-0 ${typeColor[l.log_type] ?? 'text-slate-500'}`}>[{l.log_type}]</span>
-                <span className="break-all">{l.message}</span>
+                <span className="min-w-0 flex-1 break-words">{l.message}</span>
               </div>
             ))
           )}
