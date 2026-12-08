@@ -10,7 +10,7 @@ name: CI & Docker Image
 
 on:
   push:
-    branches: [main, docker_main]
+    branches: [main, docker_main, sync-173]
     tags: ['v*']
   pull_request:
 
