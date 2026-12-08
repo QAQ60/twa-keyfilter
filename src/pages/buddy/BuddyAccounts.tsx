@@ -559,7 +559,7 @@ export default function BuddyAccounts() {
         }
         actions={
           <>
-            <button onClick={() => void refresh()} className="btn-outline" disabled={loading}>
+            <button onClick={() => void refresh()} className="btn-outline shrink-0" disabled={loading}>
               <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> 刷新
             </button>
             <button

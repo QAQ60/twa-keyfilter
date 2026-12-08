@@ -457,7 +457,7 @@ export default function CodeArtsApiService() {
         title="CodeArts · 资源调度"
         desc="华为云码道（国内站）AK/SK 账号池 · SDK-HMAC-SHA256 签名 · 资源提供给API网关使用"
         actions={
-          <button className="btn-outline" onClick={() => void refreshStatus()}>
+          <button className="btn-outline shrink-0" onClick={() => void refreshStatus()}>
             <RefreshCw size={15} /> 刷新
           </button>
         }

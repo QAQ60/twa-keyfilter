@@ -591,7 +591,7 @@ export default function ApiService() {
         title="Trae · 资源调度"
         desc="服务资源池管理 · 账号调度与模型目录 · 资源提供给API网关使用"
         actions={
-          <button className="btn-outline" onClick={() => void refreshStatus()}>
+          <button className="btn-outline shrink-0" onClick={() => void refreshStatus()}>
             <RefreshCw size={15} /> 刷新
           </button>
         }

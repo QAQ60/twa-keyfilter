@@ -299,7 +299,7 @@ export default function QoderCheckin() {
             {running ? '签到进行中，逐账号结果见下方实时进度…' : '签到结果将展示在下方实时进度卡'}
           </span>
           <div className="flex items-center gap-2">
-            <button className="btn-outline" onClick={() => void refresh()} disabled={refreshing}>
+            <button className="btn-outline shrink-0" onClick={() => void refresh()} disabled={refreshing}>
               <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} /> 刷新
             </button>
             <button className="btn-outline" onClick={() => void startCheckin()} disabled={running}>

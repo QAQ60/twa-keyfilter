@@ -211,7 +211,7 @@ export default function BuddyAiOverview() {
         title="BuddyAI · 概述"
         desc="Buddy 国际版（workbuddy.ai）运行总览 · 独立池/独立记账 · 打卡调度与积分"
         actions={
-          <button onClick={() => void refresh()} className="btn-outline" disabled={refreshing}>
+          <button onClick={() => void refresh()} className="btn-outline shrink-0" disabled={refreshing}>
             <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} /> 刷新
           </button>
         }

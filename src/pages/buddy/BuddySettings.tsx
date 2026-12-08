@@ -150,7 +150,7 @@ export default function BuddySettings() {
         desc="定时任务 · 签到参数 · 本机 auth 文件（失败通知在系统设置 → 通知渠道配置）"
         actions={
           <>
-            <button className="btn-outline" onClick={() => void refresh()} disabled={refreshing}>
+            <button className="btn-outline shrink-0" onClick={() => void refresh()} disabled={refreshing}>
               <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} /> 刷新
             </button>
             <button className="btn-outline" onClick={() => void save()} disabled={saving || !settings}>

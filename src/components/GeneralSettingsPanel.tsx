@@ -497,42 +497,44 @@ export default function GeneralSettingsPanel() {
               >
                 <div className="absolute inset-0 bg-black/40 backdrop-blur-sm" />
                 <div
-                  className="card animate-fade-in relative z-10 w-full max-w-sm p-4 shadow-xl"
+                  className="card animate-fade-in relative z-10 flex max-h-[calc(100dvh-2rem)] w-full max-w-sm flex-col overflow-hidden p-4 shadow-xl"
                   role="dialog"
                   aria-modal="true"
                   onClick={(e) => e.stopPropagation()}
                 >
-                  <h3 className="mb-1 text-sm font-semibold text-slate-800 dark:text-zinc-100">
+                  <h3 className="mb-1 shrink-0 text-sm font-semibold text-slate-800 dark:text-zinc-100">
                     更换「{tab.label}」图标
                   </h3>
-                  <p className="mb-3 text-xs text-slate-400">
+                  <p className="mb-3 shrink-0 text-xs text-slate-400">
                     选择侧边栏显示图标，点底部「保存设置」生效；非法/缺失自动回退内置默认（{DEFAULT_APP_ICONS[tab.key]}）。
                   </p>
-                  <div className="grid grid-cols-8 gap-1">
-                    {ICON_CHOICES.map((c) => {
-                      const Choice = c.icon;
-                      const selected = selectedName === c.name;
-                      return (
-                        <button
-                          key={c.name}
-                          type="button"
-                          title={c.name}
-                          onClick={() => {
-                            setAppIcon(tab.key, c.name);
-                            setIconPickerFor(null);
-                          }}
-                          className={`flex h-8 items-center justify-center rounded-md transition ${
-                            selected
-                              ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
-                              : 'text-slate-600 hover:bg-slate-200 dark:text-zinc-400 dark:hover:bg-zinc-800'
-                          }`}
-                        >
-                          <Choice size={16} />
-                        </button>
-                      );
-                    })}
+                  <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+                    <div className="grid grid-cols-8 gap-1">
+                      {ICON_CHOICES.map((c) => {
+                        const Choice = c.icon;
+                        const selected = selectedName === c.name;
+                        return (
+                          <button
+                            key={c.name}
+                            type="button"
+                            title={c.name}
+                            onClick={() => {
+                              setAppIcon(tab.key, c.name);
+                              setIconPickerFor(null);
+                            }}
+                            className={`flex h-8 items-center justify-center rounded-md transition ${
+                              selected
+                                ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                                : 'text-slate-600 hover:bg-slate-200 dark:text-zinc-400 dark:hover:bg-zinc-800'
+                            }`}
+                          >
+                            <Choice size={16} />
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
-                  <div className="mt-3 flex items-center justify-between">
+                  <div className="mt-3 flex shrink-0 items-center justify-between">
                     {customizedName ? (
                       <button
                         className="btn-outline !px-2.5 !py-1 text-xs"

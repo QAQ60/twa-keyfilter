@@ -152,7 +152,7 @@ export default function QoderSettings() {
         desc="通用配置 · 定时任务（服务端内置调度器自动执行）"
         actions={
           <>
-            <button className="btn-outline" disabled={refreshing} onClick={() => void refresh()}>
+            <button className="btn-outline shrink-0" disabled={refreshing} onClick={() => void refresh()}>
               <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} /> 刷新
             </button>
             <button className="btn-outline" disabled={saving || !settings} onClick={() => void save()}>

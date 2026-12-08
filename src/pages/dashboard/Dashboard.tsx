@@ -1137,7 +1137,7 @@ export default function CreditsDashboard({ platform }: { platform: Platform }) {
               顶部筛选仅收窄账号候选，会话结果按页内筛选过滤
             </span>
           )}
-          <button className="btn-outline" onClick={() => void refresh(true)} disabled={loading}>
+          <button className="btn-outline shrink-0" onClick={() => void refresh(true)} disabled={loading}>
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> 刷新数据
           </button>
         </div>

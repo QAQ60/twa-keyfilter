@@ -380,7 +380,7 @@ export default function Accounts() {
         }
         actions={
           <>
-            <button onClick={() => void onRefresh()} disabled={refreshBusy} className="btn-outline" title="刷新账号列表与积分数据">
+            <button onClick={() => void onRefresh()} disabled={refreshBusy} className="btn-outline shrink-0" title="刷新账号列表与积分数据">
               {refreshBusy ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />} 刷新
             </button>
             <button onClick={() => setOAuthOpen(true)} className="btn-outline" title="通过 OAuth 授权登录添加账号">

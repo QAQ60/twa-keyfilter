@@ -455,7 +455,7 @@ export default function BuddyAiAccounts() {
         }
         actions={
           <>
-            <button onClick={() => void refresh()} className="btn-outline" disabled={loading}>
+            <button onClick={() => void refresh()} className="btn-outline shrink-0" disabled={loading}>
               <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> 刷新
             </button>
             <button className="btn-outline" onClick={() => void startOauth()} disabled={oauthBusy} title={oauthBusy ? 'OAuth 流程进行中…' : undefined}>

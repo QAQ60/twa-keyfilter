@@ -188,7 +188,7 @@ export default function Dashboard() {
         title="Trae · 概览"
         desc="多账号签到与账号管理总览 · 告警提醒 · 签到趋势与积分榜"
         actions={
-          <button onClick={() => void refresh()} disabled={refreshing} className="btn-outline">
+          <button onClick={() => void refresh()} disabled={refreshing} className="btn-outline shrink-0">
             {refreshing ? <Loader2 size={15} className="animate-spin" /> : <RefreshCw size={15} />} 刷新
           </button>
         }

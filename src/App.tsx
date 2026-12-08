@@ -184,7 +184,7 @@ export default function App() {
           {drawerOpen && (
             <div className="fixed inset-0 z-40 md:hidden" role="dialog" aria-modal="true">
               <div className="absolute inset-0 bg-black/40" onClick={() => setDrawerOpen(false)} />
-              <div className="absolute inset-y-0 left-0 shadow-xl">
+              <div className="absolute inset-y-0 left-0 max-h-[100dvh] overflow-y-auto overscroll-contain shadow-xl">
                 <Sidebar
                   view={view}
                   onNav={(v) => {

@@ -406,7 +406,7 @@ export default function InterfaceConfig() {
         onClose={() => setEditing(false)}
         title="编辑模型白名单"
         size="lg"
-        bodyClass="max-h-[calc(100vh-560px)] min-h-[240px] overflow-y-auto"
+        bodyClass="max-h-[60vh] min-h-[180px] overflow-y-auto"
       >
         <div className="space-y-3">
           <label className="flex items-center gap-2">

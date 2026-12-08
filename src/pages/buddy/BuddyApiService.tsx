@@ -462,7 +462,7 @@ export default function BuddyApiService() {
         title="Buddy · 资源调度"
         desc="服务资源池管理 · 上游开关与模型目录 · 资源提供给API网关使用"
         actions={
-          <button className="btn-outline" onClick={() => void refresh()} disabled={refreshing}>
+          <button className="btn-outline shrink-0" onClick={() => void refresh()} disabled={refreshing}>
             <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} /> 刷新
           </button>
         }
@@ -922,7 +922,7 @@ export default function BuddyApiService() {
                 <span className="text-sm font-medium">同步官网模型（Buddy）</span>
                 <span className="text-xs text-slate-400">{catalog.length} 个模型</span>
               </div>
-              <button className="btn-outline" onClick={() => void syncCatalog()} disabled={syncing}>
+              <button className="btn-outline shrink-0" onClick={() => void syncCatalog()} disabled={syncing}>
                 <RefreshCw size={14} className={syncing ? 'animate-spin' : ''} />
                 {syncing ? '同步中…' : '同步官网模型'}
               </button>

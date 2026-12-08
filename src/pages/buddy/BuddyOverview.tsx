@@ -235,7 +235,7 @@ export default function BuddyOverview() {
         title="Buddy · 概述"
         desc="WorkBuddy / CodeBuddy 运行总览 · 账号 / 积分 / 告警提醒 · 签到趋势与积分榜"
         actions={
-          <button onClick={() => void refresh(true)} className="btn-outline" disabled={refreshing}>
+          <button onClick={() => void refresh(true)} className="btn-outline shrink-0" disabled={refreshing}>
             <RefreshCw size={15} className={refreshing ? 'animate-spin' : ''} /> 刷新
           </button>
         }
