@@ -134,15 +134,25 @@ export function Modal({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
-      <div className={`card relative z-10 w-full ${widthClass ?? (size === '2xl' ? 'max-w-[78rem]' : size === 'xl' ? 'max-w-4xl' : size === 'lg' ? 'max-w-2xl' : 'max-w-lg')} animate-fade-in p-5 shadow-xl`} role="dialog" aria-modal="true">
-        <div className="mb-3 flex items-center justify-between">
+      {/* 卡片本身限高 + flex 列布局：header 与 footer 固定，仅内容区滚动 */}
+      <div
+        className={`card relative z-10 flex max-h-[calc(100dvh-2rem)] w-full flex-col ${widthClass ?? (size === '2xl' ? 'max-w-[78rem]' : size === 'xl' ? 'max-w-4xl' : size === 'lg' ? 'max-w-2xl' : 'max-w-lg')} animate-fade-in p-5 shadow-xl`}
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="mb-3 flex shrink-0 items-center justify-between">
           <h3 className="text-base font-semibold text-slate-800 dark:text-zinc-100">{title}</h3>
           <button className="btn-ghost h-8 w-8 !p-0" onClick={onClose} aria-label="关闭">
             <X size={16} />
           </button>
         </div>
-        <div className={`text-sm text-slate-600 dark:text-zinc-300 ${bodyClass ?? ''}`}>{children}</div>
-        {footer && <div className="mt-5 flex justify-end gap-2">{footer}</div>}
+        {/* 内容区独立滚动：长表单不再把 footer 顶出屏幕 */}
+        <div
+          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain text-sm text-slate-600 dark:text-zinc-300 ${bodyClass ?? ''}`}
+        >
+          {children}
+        </div>
+        {footer && <div className="mt-5 flex shrink-0 flex-wrap justify-end gap-2">{footer}</div>}
       </div>
     </div>
   );
@@ -152,10 +162,13 @@ export function EmptyState({
   icon,
   title,
   hint,
+  children,
 }: {
   icon?: ReactNode;
   title: string;
   hint?: string;
+  /** 可选行动区（如引导按钮），渲染在提示文案下方 */
+  children?: ReactNode;
 }) {
   return (
     <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 py-12 text-center dark:border-zinc-700">
@@ -166,6 +179,7 @@ export function EmptyState({
       )}
       <p className="text-sm font-medium text-slate-600 dark:text-zinc-300">{title}</p>
       {hint && <p className="mt-1 max-w-sm text-xs text-slate-400">{hint}</p>}
+      {children && <div className="mt-4">{children}</div>}
     </div>
   );
 }

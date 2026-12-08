@@ -122,10 +122,15 @@ function SystemLogsTab() {
             <EmptyState icon={<Trash2 size={28} />} title="暂无日志" hint="尝试调整类型与关键字后查询。" />
           ) : (
             logs.map((l, i) => (
-              <div key={i} className="flex flex-wrap gap-x-2 gap-y-0.5 border-b border-slate-200 py-1 dark:border-zinc-800">
-                <span className="shrink-0 font-mono text-slate-400">{l.time}</span>
-                <span className={`shrink-0 ${typeColor[l.log_type] ?? 'text-slate-500'}`}>[{l.log_type}]</span>
-                <span className="min-w-0 flex-1 break-words">{l.message}</span>
+              <div key={i} className="border-b border-slate-200 py-1.5 dark:border-zinc-800">
+                {/* 手机：时间戳+标签一行，正文下一行占满；sm 起同行 */}
+                <div className="flex flex-col gap-0.5 sm:flex-row sm:flex-wrap sm:items-baseline sm:gap-x-2">
+                  <div className="flex shrink-0 items-baseline gap-1.5">
+                    <span className="font-mono text-[11px] text-slate-400">{l.time}</span>
+                    <span className={`text-[11px] ${typeColor[l.log_type] ?? 'text-slate-500'}`}>[{l.log_type}]</span>
+                  </div>
+                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-all sm:break-normal">{l.message}</span>
+                </div>
               </div>
             ))
           )}
@@ -168,6 +173,7 @@ const RECENT_POOLS = [
   { v: 'buddy', label: 'Buddy' },
   { v: 'buddy-ai', label: 'Buddy AI' },
   { v: 'qoder', label: 'Qoder' },
+  { v: 'codearts', label: 'CodeArts' },
   { v: 'custom', label: '自定义' },
 ];
 const RECENT_RESULTS = [

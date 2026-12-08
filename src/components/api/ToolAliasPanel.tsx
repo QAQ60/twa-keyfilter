@@ -77,7 +77,9 @@ export default function ToolAliasPanel() {
 
   /** 保存前置校验：from 必填且唯一、拒绝裸「*」（空前缀会改写全部工具名，
    * 后端落库层同样拒绝）；未停用行 to 必填非空（别名不可为空串，后端落库层
-   * 同样拒绝——工具名改写为空会破坏 function calling 协议） */
+   * 同样拒绝——工具名改写为空会破坏 function calling 协议）；空规则防护
+   * （issue #240）：别名与原名相同的规则改写零效果，且合并语义下同名覆盖
+   * 会让内置真实别名失效 */
   const validate = (): string | null => {
     const seen = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
@@ -89,6 +91,8 @@ export default function ToolAliasPanel() {
       if (seen.has(from)) return `「原工具名」重复：${from}`;
       seen.add(from);
       if (r.to !== null && !r.to.trim()) return `「${from}」的别名不能为空（停用请勾选停用）`;
+      if (r.to !== null && r.to.trim() === from)
+        return `「${from}」的别名与原名相同（空规则：改名零效果且覆盖内置别名）——如需停用请勾选停用，否则请填写语义保持的新名`;
     }
     return null;
   };
@@ -163,8 +167,9 @@ export default function ToolAliasPanel() {
             支持「前缀*」通配（如 acp_* 匹配全部 acp_ 前缀工具名，精确规则优先）；
             别名必须非空且请求/响应双向一致，不支持留空剥离与多候选；别名不得与请求中
             其他真实工具名重名（重名时该规则自动跳过、原名透传）。生效面：Trae 池
-            （SOLO 管线）、Qoder 池（issue #158）与 WB 族池（Buddy CN / BuddyAI Intl），
-            三者均受「指纹清洗」tab 对应池级开关门控（默认开）。规则表为增量覆盖：
+            （SOLO 管线）、Qoder 池与 WB 族池（Buddy CN / BuddyAI Intl），均受
+            「指纹清洗」tab 对应池级开关门控（默认开）；CodeArts 池转发管线暂未接入
+            清洗/别名改写，不受门控、原名透传。规则表为增量覆盖：
             内置默认表始终生效，此处可覆盖、追加或停用（停用 = 原名透传，且不被
             通配规则接管）。保存即对下一条请求生效，
             无需重启网关；

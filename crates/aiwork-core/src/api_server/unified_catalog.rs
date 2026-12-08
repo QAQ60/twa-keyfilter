@@ -151,6 +151,9 @@ fn vendor_of(canonical: &str) -> &'static str {
         ("space-bunny", "MiniMax"),
         ("spacebunny", "MiniMax"),
         ("mimo", "小米"),
+        // 2026-11-24：CodeArts 目录实测模型 openpangu-2.0-flash/pro、openpangu-2.1-pro，
+        // 供应商为华为盘古（OpenPangu 系列）
+        ("openpangu", "华为盘古"),
     ] {
         if canonical.starts_with(prefix) {
             return vendor;
@@ -255,7 +258,7 @@ pub fn unified_models_whitelisted(
     trae_ok: bool,
     buddy_ok: bool,
 ) -> Vec<UnifiedModel> {
-    unified_models_whitelisted_ex(data_dir, wb_enabled, trae_ok, buddy_ok, None, None, false)
+    unified_models_whitelisted_ex(data_dir, wb_enabled, trae_ok, buddy_ok, None, None, false, None)
 }
 
 /// 同 [`unified_models_whitelisted`]，`qoder = Some((开关, 池健康))` 时合并
@@ -272,6 +275,7 @@ pub fn unified_models_whitelisted_ex(
     qoder: Option<(bool, bool)>,
     buddy_ai: Option<(bool, bool)>,
     qoder_flash_free: bool,
+    codearts: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
     let wl = load_whitelist(data_dir);
     unified_models_ex(
@@ -282,6 +286,7 @@ pub fn unified_models_whitelisted_ex(
         qoder,
         buddy_ai,
         qoder_flash_free,
+        codearts,
     )
         .into_iter()
         .filter(|m| whitelist_allows(&wl, &m.id))
@@ -421,7 +426,7 @@ pub fn unified_models(
     trae_ok: bool,
     buddy_ok: bool,
 ) -> Vec<UnifiedModel> {
-    unified_models_ex(data_dir, wb_enabled, trae_ok, buddy_ok, None, None, false)
+    unified_models_ex(data_dir, wb_enabled, trae_ok, buddy_ok, None, None, false, None)
 }
 
 /// 同 [`unified_models`]，`qoder = Some((开关, 池健康))` 时合并 Qoder 目录：
@@ -437,6 +442,7 @@ pub fn unified_models_ex(
     qoder: Option<(bool, bool)>,
     buddy_ai: Option<(bool, bool)>,
     qoder_flash_free: bool,
+    codearts: Option<(bool, bool)>,
 ) -> Vec<UnifiedModel> {
     let l1 = load_meta(data_dir);
     // 注（issue #38-4 排查决策）：Trae 侧快照（kv api_models）无条件参与聚合，
@@ -455,6 +461,8 @@ pub fn unified_models_ex(
         TargetPool::Custom => true,
         // Qoder：开关 && 池健康（调用方未提供旗标时该源不参与聚合）
         TargetPool::Qoder => qoder.map_or(false, |(e, ok)| e && ok),
+        // CodeArts：开关 && 池健康（同 Qoder 口径，未提供旗标时不参与聚合）
+        TargetPool::CodeArts => codearts.map_or(false, |(e, ok)| e && ok),
     };
 
     let mut order: Vec<String> = Vec::new();
@@ -473,6 +481,11 @@ pub fn unified_models_ex(
     let mut qoder_ctx: HashMap<String, u64> = HashMap::new();
     let mut qoder_mt: HashMap<String, u64> = HashMap::new();
     let mut qoder_img: HashMap<String, bool> = HashMap::new();
+    // CodeArts 侧候选值（同 qoder 模式）：context_length/supports_image 由末段
+    // 按命中侧（hit == codearts）选定——合并时无条件覆盖会把禁用态目录的残留
+    // 声明拖进多源条目
+    let mut codearts_ctx: HashMap<String, u64> = HashMap::new();
+    let mut codearts_img: HashMap<String, bool> = HashMap::new();
     // 自定义模型供应商（canonical → 用户填写值；聚合末段优先于系列推断）
     let mut custom_vendor: HashMap<String, String> = HashMap::new();
     // Custom 侧候选值（审查修复，镜像 buddy_ctx/qoder_ctx 模式）：context/
@@ -484,9 +497,6 @@ pub fn unified_models_ex(
     let mut custom_img: HashMap<String, bool> = HashMap::new();
 
     // 源1：Trae（先入者；同 canonical 的 wb 条目随后合并）
-    // Max Mode 支持表（issue #T4.3）：官方目录 `max > dev` 一次性建表，
-    // 目录未收录的模型回落静态白名单（见 models_sync::trae_max_mode_map）
-    let max_mode_map = super::models_sync::trae_max_mode_map(data_dir);
     for m in &trae_list {
         let canonical = canonical_id(&m.id);
         if canonical.is_empty() || acc.contains_key(&canonical) {
@@ -504,12 +514,7 @@ pub fn unified_models_ex(
                 region: None,
                 rate: t.rate,
                 efforts: t.efforts.clone(),
-                // Max Mode 支持（issue #T4.3）：优先读官方目录 `max > dev`
-                // （每 2h 同步的真实数据），目录未收录时回落静态表。
-                // 用循环外建好的批量表，避免逐模型重复扫目录
-                max_mode: max_mode_map.get(&canonical).copied().unwrap_or_else(|| {
-                    super::efforts::trae_max_mode_static_fallback(&canonical)
-                }),
+                max_mode: super::efforts::trae_max_mode_supported(&canonical),
                 context_length: t.context_length,
                 max_tokens: t.max_tokens,
                 supports_image: t.supports_image,
@@ -909,44 +914,102 @@ pub fn unified_models_ex(
         }
     }
 
+    // 源6：CodeArts（阶段2，codearts_catalog 进程目录；对外标识 codearts）——
+    // 调用方未提供旗标时不合并（旧签名包装/测试零变化）；与 Trae/Buddy/Qoder
+    // 同 canonical 条目仅追加来源标记，倍率取目录 rate（无声明 = None）
+    if codearts.is_some() {
+        for m in crate::tasks::codearts_catalog::list_models() {
+            let Some(id) = m.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let canonical = canonical_id(id);
+            if canonical.is_empty() {
+                continue;
+            }
+            let crate_rate = m.get("rate").and_then(Value::as_f64);
+            let crate_ctx = m.get("context_length").and_then(Value::as_u64).filter(|v| *v > 0);
+            let crate_img = m.get("supports_image").and_then(Value::as_bool);
+            let display = m
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let crate_efforts: Vec<String> = m
+                .get("efforts")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default();
+            match acc.get_mut(&canonical) {
+                Some(u) => {
+                    u.sources.push(UnifiedSource {
+                        pool: "codearts",
+                        rate: crate_rate,
+                        enabled: enabled_of(TargetPool::CodeArts),
+                        disabled: false,
+                    });
+                    if let Some(r) = crate_rate {
+                        u.rate = Some(r);
+                    }
+                    // 候选记入 map，由末段按命中侧选定（镜像 qoder 模式）：
+                    // CodeArts 池禁用或未命中时，目录残留声明不得覆盖多源条目
+                    if let Some(c) = crate_ctx {
+                        codearts_ctx.insert(canonical.clone(), c);
+                    }
+                    if let Some(img) = crate_img {
+                        codearts_img.insert(canonical.clone(), img);
+                    }
+                    if !crate_efforts.is_empty() {
+                        u.efforts = super::efforts::declared_union(&[
+                            std::mem::take(&mut u.efforts),
+                            crate_efforts,
+                        ]);
+                    }
+                }
+                None => {
+                    order.push(canonical.clone());
+                    acc.insert(
+                        canonical,
+                        UnifiedModel {
+                            id: id.to_string(),
+                            display,
+                            vendor: "CodeArts".to_string(),
+                            region: None,
+                            rate: crate_rate,
+                            efforts: crate_efforts,
+                            max_mode: false,
+                            context_length: crate_ctx,
+                            max_tokens: None,
+                            supports_image: crate_img,
+                            sources: vec![UnifiedSource {
+                                pool: "codearts",
+                                rate: crate_rate,
+                                enabled: enabled_of(TargetPool::CodeArts),
+                                disabled: false,
+                            }],
+                            manual: false,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     let mut out: Vec<UnifiedModel> = order
         .into_iter()
         .filter_map(|c| acc.remove(&c))
         .collect();
 
-    // 顶层字段按当前调度策略命中来源侧选定（§3.1/§3.3 #2）：
-    // per_model 覆盖优先 → 全局 priority；命中侧未声明时退可用源，最后退首源
+    // 顶层字段按当前调度策略命中来源侧选定（§3.1/§3.3 #2）：显式链/per_model
+    // 与 dispatch 同序，auto 按目录层可用的并列序展开（无池快照，不声称复算 smart）；
+    // 命中侧未声明时退可用源，最后退首源。
     let policy = super::dispatch::load_policy(data_dir);
     for u in &mut out {
         let canonical = canonical_id(&u.id);
-        let mut pools: Vec<TargetPool> = policy
-            .per_model
-            .get(&canonical)
-            .unwrap_or(&policy.priority)
-            .iter()
-            .filter_map(|s| TargetPool::parse(s))
-            .collect();
-        // 审查修复（P1）：v3 已废除「custom 命中即直达」短路（dispatch ⓪ 移除，
-        // 默认候选序 = [buddy, trae, qoder, buddy-ai, custom] 尾部兜底）——目录
-        // 命中侧同步对齐 dispatch 候选序口径：per_model/全局优先级序 + 缺池尾部
-        // 补齐（与 resolve_target 的补齐序列一致），custom 仅在候选序排到时才命中。
-        // 否则多源同名模型会出现「目录展示取 custom 侧倍率/上下文，实际调度
-        // 与计费走 Trae/Buddy」的口径错位。
-        // 边界说明：Smart 重排为请求期动态口径（到期/倍率/积分，随账号状态变化），
-        // 目录作为静态派生视图不镜像（与 sticky/前缀锁定/Key 绑定序同理）——
-        // strategy=Smart 且无 per_model 时 hit 侧可能与实际命中池不同，此为
-        // 静态目录的既有取舍，非本判定引入
-        // A2：补全序引用 dispatch::POOL_FIXED_ORDER 单一来源（此前硬编码旧序
-        // [buddy, buddy-ai, trae, ...]，priority 缺 trae/qoder 时 buddy-ai 会插到
-        // trae 前，显示层命中侧与 dispatch 实际候选序错位）
-        for p in super::dispatch::POOL_FIXED_ORDER {
-            if !pools.contains(&p) {
-                pools.push(p);
-            }
-        }
-        // 命中池：候选序首个 enabled 源 → 任一 enabled 源（A2：按 POOL_FIXED_ORDER，
-        // 与 dispatch 候选序尾部补全同源——此前按 sources 插入序，buddy-ai 被插在
-        // trae 之前导致回退顺序与默认候选序不一致）→ 首源
+        let pools = super::dispatch::catalog_chain_order(&policy, &canonical);
+        // 命中池：生效链首个 enabled 源 → 任一 enabled 源（A2：按
+        // POOL_FIXED_ORDER，与 dispatch 候选序尾部补全同源——此前按 sources 插入序，
+        // buddy-ai 被插在 trae 之前导致回退顺序与默认候选序不一致）→ 首源
         let hit = pools
             .iter()
             .find_map(|p| {
@@ -1013,6 +1076,16 @@ pub fn unified_models_ex(
                 u.supports_image = Some(*img);
             }
         }
+        // context_length/supports_image 命中 codearts → CodeArts 目录声明
+        // （同 qoder 模式：禁用或未命中时残留声明不拖低多源条目）
+        if hit == Some("codearts") {
+            if let Some(c) = codearts_ctx.get(&canonical) {
+                u.context_length = Some(*c);
+            }
+            if let Some(img) = codearts_img.get(&canonical) {
+                u.supports_image = Some(*img);
+            }
+        }
         // display：L1 人工 label 绝对最高优先（§3.2，覆盖双源展示名）；
         // 未人工维护时命中 buddy → 取 WB 展示名，命中 trae → 保持 Trae 侧（已含 L2 label）
         if let Some(label) = l1.get(&canonical).and_then(|m| m.label.clone()) {
@@ -1044,6 +1117,38 @@ pub fn unified_models_ex(
         }
         // L1 人工维护标记统一按覆盖层判定
         u.manual = l1.contains_key(&canonical);
+        // L1 人工 meta 作用于 CodeArts 源（CodeArts 资源调度页编辑弹框，§6.1 同款）：
+        // rate/efforts/context/max_tokens/image 人工值覆盖目录同步值（源6合并时目录值
+        // 已在，此处人工有值才覆盖，None = 未设置交由目录兜底）；meta.enabled=false
+        // → CodeArts 源级静态禁用（issue #145 同语义：目录保留条目，dispatch 不路由）。
+        // 仅纯 codearts 单源条目整体覆盖；多源条目的 codearts 侧只影响其源标记
+        //（disabled），顶层字段按命中侧口径已在上方处理，不在此重复覆盖。
+        if u.sources.len() == 1 && u.sources[0].pool == "codearts" {
+            if let Some(l) = l1.get(&canonical) {
+                if l.rate.is_some() {
+                    u.rate = l.rate;
+                }
+                if let Some(e) = l.efforts.as_ref().filter(|e| !e.is_empty()) {
+                    u.efforts = e.clone();
+                }
+                if l.context_length.is_some() {
+                    u.context_length = l.context_length;
+                }
+                if l.max_tokens.is_some() {
+                    u.max_tokens = l.max_tokens;
+                }
+                if l.supports_image.is_some() {
+                    u.supports_image = l.supports_image;
+                }
+            }
+            if let Some(src) = u.sources.first_mut() {
+                src.disabled = l1
+                    .get(&canonical)
+                    .and_then(|l| l.enabled)
+                    .map_or(false, |e| !e);
+                src.rate = u.rate;
+            }
+        }
         // 供应商：自定义模型用户填写值优先，否则按模型名系列推断（未知空串 → 前端显示 —）
         u.vendor = custom_vendor
             .get(&canonical)
@@ -1274,7 +1379,7 @@ mod tests {
     #[test]
     fn t_buddy_ai_source_merged() {
         let f = fixture(&[("glm-5.3", None)], &["glm-5.3"], None);
-        let list = unified_models_ex(&f.dir, true, true, true, None, Some((true, true)), false);
+        let list = unified_models_ex(&f.dir, true, true, true, None, Some((true, true)), false, None);
         // Intl 专属 id：deepseek-v4.1-flash 新条目，来源 buddy-ai 且 enabled
         let d = find(&list, "deepseek-v4.1-flash");
         let ds = d.sources.iter().find(|s| s.pool == "buddy-ai").expect("Intl 专属条目应带 buddy-ai 源");
@@ -1285,7 +1390,7 @@ mod tests {
         assert!(g.sources.iter().any(|s| s.pool == "buddy"));
         assert!(g.sources.iter().any(|s| s.pool == "buddy-ai"));
         // 开关关闭 → 徽章置灰，条目仍在
-        let list2 = unified_models_ex(&f.dir, true, true, true, None, Some((false, true)), false);
+        let list2 = unified_models_ex(&f.dir, true, true, true, None, Some((false, true)), false, None);
         let d2 = find(&list2, "deepseek-v4.1-flash");
         assert!(!d2.sources.iter().find(|s| s.pool == "buddy-ai").unwrap().enabled);
         // 未提供旗标（旧签名包装语义）→ 不合并
@@ -1442,6 +1547,54 @@ mod tests {
         assert_eq!(find(&list, "new-official-model").id, "new-official-model", "同步新增条目可见");
         // meta 文件未被同步重写触碰（文件隔离）
         assert!(load_meta(&f.dir).contains_key("glm-5.3"));
+    }
+
+    /// v4：统一目录命中侧跟随 nodes 链（显式链优先于 custom 同名源与旧 priority）
+    #[test]
+    fn tv4_catalog_source_follows_nodes_chain() {
+        let f = fixture(&[("Kimi-K2.7-Code", None)], &["kimi-k2.7-code"], None);
+        // 显式 nodes 链 → 顶层展示取链首命中的启用源。
+        crate::store::db(&f.dir)
+            .kv_set(
+                "dispatch_policy",
+                &json!({"nodes": ["trae"], "priority": ["buddy"], "fallback": true}),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "dispatch_policy");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").display, "Kimi-K2.7-Code");
+
+        // custom 同名源不得绕过显式链抢占展示命中侧（dispatch 已无 custom ⓪ 短路）。
+        crate::store::docs::custom_models_save(
+            &crate::store::db(&f.dir),
+            &crate::api_server::custom_models::CustomModelsFile {
+                models: vec![crate::api_server::custom_models::CustomModel {
+                    id: "cm-nodes0001".into(),
+                    name: "kimi-k2.7-code".into(),
+                    base_url: "https://x".into(),
+                    enabled: true,
+                    rate: 0.0,
+                    ..Default::default()
+                }],
+                updated_at: 0,
+            },
+        )
+        .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "custom_models");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").rate, Some(0.83));
+
+        // per_model 严格覆盖 nodes：模型级链优先。
+        crate::store::db(&f.dir)
+            .kv_set(
+                "dispatch_policy",
+                &json!({"nodes": ["trae"], "priority": ["buddy"], "fallback": true,
+                        "per_model": {"kimi-k2.7-code": ["buddy"]}}),
+            )
+            .unwrap();
+        super::super::config_cache::invalidate(&f.dir, "dispatch_policy");
+        let list = unified_models(&f.dir, true, true, true);
+        assert_eq!(find(&list, "kimi-k2.7-code").display, "KIMI-K2.7-CODE");
     }
 
     /// 双源顶层 display / supports_image 跟随调度策略命中侧（修复：不再无条件取 WB 值）
@@ -1806,5 +1959,15 @@ mod tests {
         // 显式 true：与未设置同语义，不禁用
         let ds = find(&list, "DeepSeek-V4-Flash");
         assert!(ds.sources.iter().all(|s| !s.disabled));
+    }
+
+    /// vendor_of 系列推断：CodeArts 实测模型 openpangu-* → 华为盘古；
+    /// 未知前缀仍为空串（前端显示 —）
+    #[test]
+    fn t23_vendor_of_openpangu_is_huawei_pangu() {
+        assert_eq!(vendor_of("openpangu-2.0-flash"), "华为盘古");
+        assert_eq!(vendor_of("openpangu-2.1-pro"), "华为盘古");
+        assert_eq!(vendor_of("openpangu"), "华为盘古");
+        assert_eq!(vendor_of("unknown-model-x"), "");
     }
 }

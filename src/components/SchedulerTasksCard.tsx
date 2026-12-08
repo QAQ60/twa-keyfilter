@@ -29,10 +29,15 @@ const TASK_DESC: Record<string, string> = {
   'qoder-credits-snapshot': '积分余额每日快照，补齐积分看板消耗趋势',
   'qoder-catalog-sync': '同步 Qoder 上游模型目录（不消耗积分），供网关模型映射使用',
   'qoder-sessions-compact': '每 6 小时合并历史会话流水为聚合行（固定周期，保留近 3 天请求级明细）',
+  'codearts-checkin': '全账号每日自动签到领取积分（最高 1000 积分/日），已领账号自动跳过',
+  'codearts-refresh': '每 6 小时为 OAuth 临时凭据静默续期（固定周期，不受时刻配置影响）',
+  'codearts-credits-snapshot': 'CodeArts 积分余额每日快照，补齐积分看板消耗趋势',
+  'codearts-usage-sync': '官方用量明细同步落库，补齐积分看板官方源数据（模式随环境配置页「官方数据同步」联动）',
+  'codearts-catalog-sync': '签名拉取 CodeArts 上游模型目录（不消耗积分），供网关模型映射使用',
 };
 
 /** 可配置「每小时/每N小时」模式的任务（看板数据同步类，与服务端 HOURLY_CAPABLE 对齐） */
-const HOURLY_TASKS = ['wb-credits-snapshot', 'trae-credits-snapshot', 'trae-usage-sync', 'models-sync'];
+const HOURLY_TASKS = ['wb-credits-snapshot', 'trae-credits-snapshot', 'trae-usage-sync'];
 
 /** 外部接管开关（wb-checkin → settings.auto_checkin）：checked + 切换回调 */
 export interface TaskToggleOverride {
@@ -47,6 +52,7 @@ export default function SchedulerTasksCard({
   title = '定时任务',
   desc = '由服务端内置调度器每日自动执行，失败 30 分钟后自动重试。',
   overrides,
+  timeLockedTitles,
   className,
 }: {
   taskKeys: string[];
@@ -54,6 +60,9 @@ export default function SchedulerTasksCard({
   desc?: string;
   /** 需要（部分开关）绑定到其他配置源时提供，如 wb-checkin → auto_checkin */
   overrides?: Record<string, TaskToggleOverride>;
+  /** 锁定特定任务的每日时刻输入（key → 提示文案），如随机签到开启时固定时刻不生效
+   *（第三轮审查 L：与 CodeArts/BuddyAi 页 TaskRow 的 disabled 口径对齐） */
+  timeLockedTitles?: Record<string, string>;
   className?: string;
 }) {
   const pushToast = useAppStore((s) => s.pushToast);
@@ -303,35 +312,36 @@ export default function SchedulerTasksCard({
                           title="间隔小时数（1-24，失焦保存；距上次成功满间隔才再跑）"
                         />
                       )}
-                    {/* 周期文字类任务（每N小时/每N天/每小时/已关闭）直接显示 Badge，
-                        不渲染 time input（value 为“每N小时”塞进 type=time 会失效/空白，
-                        正是 Qoder 快照/会话合并任务“时间看不见”的根因）。
-                        HOURLY_TASKS 且非 daily 时前面已有模式选择器+间隔数字框，这里跳过避免重复。 */}
-                    {t &&
-                    !/^\d{1,2}:\d{2}$/.test(t.time) &&
-                    !(HOURLY_TASKS.includes(key) && modes[key] !== 'daily') ? (
-                      <Badge tone="violet" title="周期性任务，由服务端按间隔自动执行，触发时刻不可配置">
+                    {t && t.mode === 'every6h' ? (
+                      <Badge tone="violet" title="固定周期任务：每 6 小时自动执行一次，触发时刻不可配置">
+                        {t.time}
+                      </Badge>
+                    ) : t && !/^\d{2}:\d{2}$/.test(t.time) ? (
+                      // 非 HH:MM 形态 = 非每日档（hourly/every_hours/every_days/已关闭）：
+                      // 时刻不可编辑，徽标展示（1.7.0 审查修复：此前 hourly/every_hours
+                      // 档会把「每小时/每N小时」塞进 time 输入框，编辑值被后端忽略）
+                      <Badge tone="slate" title="非每日模式：按周期自动执行，触发时刻不可配置">
                         {t.time}
                       </Badge>
                     ) : (
-                      t &&
-                      !(HOURLY_TASKS.includes(key) && modes[key] !== 'daily') && (
+                      t && (
                         <input
                           type="time"
                           value={t.time}
-                          disabled={timeSaving === key}
+                          disabled={timeSaving === key || !!timeLockedTitles?.[key]}
                           onChange={(e) => void saveTime(key, e.target.value)}
+                          aria-label={`${t.name ?? key} 触发时刻`}
                           className="w-[92px] rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-xs tabular-nums text-slate-600 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
-                          title="每日触发时刻（修改即时保存；留空恢复默认）"
+                          title={timeLockedTitles?.[key] ?? '每日触发时刻（修改即时保存；留空恢复默认）'}
                         />
                       )
                     )}
                     {times[key] && t?.time !== undefined && (
                       <button
                         onClick={() => void saveTime(key, '')}
-                        disabled={timeSaving === key}
+                        disabled={timeSaving === key || !!timeLockedTitles?.[key]}
                         className="text-xs text-slate-400 underline-offset-2 hover:text-brand-500 hover:underline"
-                        title="恢复该任务的默认时刻"
+                        title={timeLockedTitles?.[key] ?? '恢复该任务的默认时刻'}
                       >
                         默认
                       </button>

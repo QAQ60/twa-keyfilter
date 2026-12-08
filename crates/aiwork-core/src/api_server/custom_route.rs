@@ -264,8 +264,7 @@ pub fn probe(cm: &CustomModel) -> Result<String, String> {
         })?;
     let lines = wb_upstream::lines_with_first_byte_timeout(reader)
         .map_err(|_| "10 秒内未收到上游响应（首字超时）".to_string())?;
-    let (resp, error_info) =
-        wb_sse::aggregate(lines, &format!("probe-{}", now_ts()), &cm.name, None);
+    let (resp, error_info) = wb_sse::aggregate(lines, &format!("probe-{}", now_ts()), None);
     match (resp, error_info) {
         (Some(r), None) => {
             let content = r
@@ -651,15 +650,25 @@ pub async fn custom_aggregate_chat(
             let read_slot = wb_upstream::new_read_err_slot();
             let lines = match wb_upstream::lines_with_first_byte_timeout_tracked(reader, read_slot.clone()) {
                 Ok(l) => l,
-                Err(()) => {
+                Err(fail) => {
                     custom_lb::note_circuit_failure(&cm.id, FailKind::Server);
                     let duration_ms = start_ts.elapsed().as_millis() as u64;
                     state.record_usage_custom(&model, &key_id, false, stream, duration_ms, 0, 0, &session_ctx);
+                    // 3.9.7 审查修复：按 FirstByteFail 分类报错——Dead（首行前
+                    // IO/EOF，连接即败）此前笼统报「10 秒内未响应」，误导排障方向
+                    let (stage_note, err_text) = match fail {
+                        wb_upstream::FirstByteFail::Timeout =>
+                            ("first byte timeout", "自定义上游 10 秒内未响应（首字超时）"),
+                        wb_upstream::FirstByteFail::Dead => (
+                            "connection dead before first byte",
+                            "自定义上游连接失败（首行前 IO 错误/EOF，连接即败）",
+                        ),
+                    };
                     state.logger.log_request_stage(
                         "custom", "POST", proto.log_path(), &model, stream, 504, "custom",
-                        duration_ms, &key_name, &acct_name, Some(stage), Some("first byte timeout"),
+                        duration_ms, &key_name, &acct_name, Some(stage), Some(stage_note),
                     );
-                    last_err = "自定义上游 10 秒内未响应（首字超时）".into();
+                    last_err = err_text.into();
                     attempt += 1;
                     if attempt >= max_attempts {
                         break;
@@ -667,7 +676,7 @@ pub async fn custom_aggregate_chat(
                     continue;
                 }
             };
-            let (resp, error_info) = wb_sse::aggregate(lines, &format!("chatcmpl-{}", now_ts()), &model, None);
+            let (resp, error_info) = wb_sse::aggregate(lines, &format!("chatcmpl-{}", now_ts()), None);
             // P2-2：读错误槽合并——掐断丢弃部分响应，换组内下一上游。空完成
             // 哨兵同样覆盖（审查修复，与 wb_route::aggregate_with_transport_cut
             // 同口径：零内容掐断不得计入空完成指纹，否则轮换耗尽可误判

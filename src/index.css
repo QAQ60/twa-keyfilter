@@ -238,11 +238,18 @@ html.dark a:focus-visible {
   /* 卡片本身允许横向内容滚动，不外溢 */
   .card { max-width: 100%; min-width: 0; }
 
-  /* flex 行允许换行，但绝不给文字节点 min-width:fit-content
-     （那会把长段落撑出容器，导致整页横向溢出） */
+  /* ★ flex 行允许换行，但绝不给文字节点 min-width:fit-content
+     （那会把长段落撑出容器，导致整页横向溢出）。
+     注意：这里不能加 overflow-wrap: break-word——它会让日志里的
+     "max-model rate=1.33" 这类长词被逐字符拆开，看起来像竖排。 */
   .flex > p, .flex > span:not(.truncate) {
     min-width: 0;
-    overflow-wrap: break-word;
+  }
+  /* 日志正文：按词换行，不逐字符拆 */
+  .font-mono + .break-words,
+  .flex-wrap > .break-words {
+    overflow-wrap: normal;
+    word-break: normal;
   }
   /* 带图标的标题行：图标不参与收缩 */
   .card .flex.items-center.gap-2 > svg,

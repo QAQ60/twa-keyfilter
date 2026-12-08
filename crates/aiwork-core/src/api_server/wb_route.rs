@@ -199,45 +199,7 @@ fn now_ts() -> i64 {
         .unwrap_or(0)
 }
 
-/// 从客户端会话键**稳定派生**上游 conversation_id（issue #218）。
-///
-/// ## 为什么必须稳定
-///
-/// `prompt_cache_key = sha256(account_uid | conv_id)`，而上游的前缀缓存按这个键
-/// 分桶。此前 `gen_conv_id()` 每次请求都取时间戳随机生成 ⇒ 缓存键每次都变 ⇒
-/// 上游视为全新会话 ⇒ **永不命中缓存**。实测（2026-11-29）：同一段 prompt 连发
-/// 三次，`prompt_cache_hit_tokens` 全部为 0、`prompt_cache_miss_tokens` 全为 98；
-/// 日账 `cached_tokens` 从 11-23 起一直是 0（单日 prompt 高达 1.34 亿 token）。
-/// 命中部分通常按 ~10% 计费，这是积分消耗的最大单项浪费。
-///
-/// ## 派生口径
-///
-/// `sha256("wb-conv|" + 会话键)` 取 32 hex，拼成 UUID 形态（上游要求该形态）。
-/// 同一段对话（会话键相同）⇒ 同一 conv_id ⇒ 同一缓存键 ⇒ 前缀可复用；
-/// 跨账号仍隔离（`prompt_cache_key` 里还混了 `account_uid`）。
-///
-/// 会话键为空（不可粘）⇒ 回落随机生成：宁可不缓存，也不能把两个无关对话
-/// 塞进同一个上游会话（会串话）。
-pub(crate) fn stable_conv_id(session_key: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    let key = session_key.trim();
-    if key.is_empty() {
-        return None;
-    }
-    let mut h = Sha256::new();
-    h.update(b"wb-conv|");
-    h.update(key.as_bytes());
-    let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    Some(format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32]
-    ))
-}
-
-/// 生成上游 conversation_id（粘性绑定的第二段：客户端会话 → 上游会话）。
-///
-/// ⚠️ **随机生成 ** 已不适合作为常规路径（缓存永不命中，issue #218）——
-/// 调用方应优先用 [`stable_conv_id`]，仅在会话键不可用时才回落到本函数。
+/// 生成上游 conversation_id（粘性绑定的第二段：客户端会话 → 上游会话）
 pub(crate) fn gen_conv_id() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -673,9 +635,10 @@ pub(crate) fn load_tool_alias_rules(state: &WbView) -> Vec<(String, String)> {
 /// 池级指纹短记忆标记、清洗后残留自检。样本由调用点取（来源各异：请求原文
 /// body_vec / chat_body 序列化），按请求去重守卫（last_11128_sample）与终局
 /// 说明（清洗后仍命中=模板需更新 vs 内容已流出=不可同号重试）留在调用点。
-/// probe（issue #195 三期 B1）：Some((creds, model)) 时终局以 detach 线程追加
-/// 归因探针——同号新会话极简规范请求二分风控维度（账号/池标记 vs 内容残留），
-/// 结论只落日志不改重试策略
+/// probe（issue #195 三期 B1 + issue #240 二分第二步）：Some((creds, model)) 时
+/// 终局以 detach 线程追加归因探针——第一步同号新会话极简规范请求二分风控维度
+/// （账号/池标记 vs 内容残留）；第一步通过且请求带 tools 时追加第二步
+/// 「极简句表 + 原工具集」二分句表 vs 工具集通道，结论只落日志不改重试策略
 fn log_and_record_11128(
     state: &WbView,
     sample: &str,
@@ -728,22 +691,29 @@ fn log_and_record_11128(
     // 时用同一账号发极简规范请求二分定位（账号/池标记 vs 内容残留），以日志
     // 证据收敛后再修复；结论只落日志，不改 Fatal 语义
     if let Some((creds, model)) = probe {
-        probe_11128_account_marked(state, creds, model);
+        probe_11128_account_marked(
+            state,
+            creds,
+            model,
+            wb_payload::extract_tools_for_probe(converted),
+        );
     }
 }
 
-/// 11128 归因探针（issue #195 三期 B1）：用**触发 11128 的同一账号**发一次
-/// 极简规范请求（无 tools、一句通用 system，零客户端指纹；会话用 gen_conv_id()
-/// 新 id 隔离会话维度——探针只二分账号/池维度 vs 内容维度，X-Conversation
-/// 三头由 make_wb_request 按新 id 同源补齐），二分定位风控维度：
+/// 11128 归因探针（issue #195 三期 B1 + issue #240 二分第二步）：用**触发 11128
+/// 的同一账号**发一次极简规范请求（无 tools、一句通用 system，零客户端指纹；
+/// 会话用 gen_conv_id() 新 id 隔离会话维度——探针只二分账号/池维度 vs 内容维度，
+/// X-Conversation 三头由 make_wb_request 按新 id 同源补齐），二分定位风控维度：
 /// - 探针仍 11128 → 账号/池维度标记嫌疑（内容无关——建议换号/换池对照验证；
 ///   11-09 同形态曾通过的记录提示标记可能随时效/池轮换消退）；
-/// - 探针通过 → 内容残留嫌疑（指纹样本/残留自检已落上方日志，继续模板
-///   路线热更新收敛）。
+/// - 探针通过 → 内容残留嫌疑；此时若原请求带 tools（issue #240：样本 tools=[]
+///   也是指纹载体，句表已净仍被拦的排查死角），追加第二步「极简句表 + 原工具集」
+///   探针二分句表 vs 工具集通道：被拦 → 工具集嫌疑（指引「工具别名」布防），
+///   放行 → 句表/正文嫌疑（继续句表热更新收敛）。
 /// 探针 detach 线程执行（ureq 读路径无整体超时上限，同步会拖延客户端 Fatal
 /// 错误下发）；仅 Fatal 终局执行一次；自身网络/响应异常 → 归因未知不落结论
 /// （防误导）。结论只落日志，不改重试策略
-fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str) {
+fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str, tools: Option<Value>) {
     // 进程级探针去重（2026-11-20 审查修复，Medium）：FP_BLOCK_TTL（600s）窗口内
     // 客户端重试风暴会让每个 11128 Fatal 终局都 spawn 探针线程向真实上游发请求
     // （耗账号额度 + 放大上游压力），且 detach 线程读路径无整体超时、上游挂起时
@@ -774,7 +744,7 @@ fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str) {
         .name("wb-11128-probe".to_string())
         .spawn({
             let state = state.clone();
-            move || probe_11128_probe_run(state, creds, model)
+            move || probe_11128_probe_run(state, creds, model, tools)
         });
     if let Err(e) = spawn {
         state
@@ -783,8 +753,12 @@ fn probe_11128_account_marked(state: &WbView, creds: &WbCreds, model: &str) {
     }
 }
 
-/// 探针线程体（detach 发射后不管；持 WbView/WbCreds 克隆，'static）
-fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String) {
+/// 探针线程体（detach 发射后不管；持 WbView/WbCreds 克隆，'static）。
+/// 二分两步（issue #240 扩展）：第一步极简规范请求（无 tools）二分账号/池 vs
+/// 内容；第一步通过且原请求带 tools 时追加第二步「极简句表 + 原工具集」——
+/// 被拦=工具集通道嫌疑（句表清洗覆盖不到 tools 工具名/描述），放行=句表/正文
+/// 通道嫌疑。两步各用独立新会话 id（会话维度隔离）
+fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String, tools: Option<Value>) {
     let conv_id = gen_conv_id();
     state.logger.log_sched_event(&format!(
         "[11128 归因探针] 发起：同号新会话极简规范请求 pool={} uid={} model={model}",
@@ -809,12 +783,76 @@ fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String) {
             return;
         }
     };
-    let blocked = match wb_upstream::make_wb_request(&creds, &conv_id, &body_bytes) {
+    match probe_send_classify(&state, &creds, &conv_id, &body_bytes, "") {
+        // 归因未知已在 helper 内落日志，不落结论
+        None => {}
+        Some(true) => {
+            state.logger.log_sched_event(
+                "[11128 归因探针] 结论：同号新会话极简规范请求仍被拦（无工具/零指纹内容）→ 账号/池维度标记嫌疑；建议换号或换池对照验证（内容路线无需再加规则）",
+            );
+        }
+        Some(false) => {
+            state.logger.log_sched_event(
+                "[11128 归因探针] 结论：同号新会话极简规范请求通过 → 内容残留嫌疑；以上方指纹样本+残留自检定位漏网句，UI「指纹清洗」tab 热更新规则",
+            );
+            // 二分第二步（issue #240）：句表 vs 工具集。探针取清洗后工具集
+            // （extract_tools_for_probe 传入的即实际发往上游的形态），被拦而
+            // 极简句表放行 → 指纹在 tools 通道，句表加规则无法收敛
+            if let Some(tools) = tools {
+                let conv_id2 = gen_conv_id();
+                let body2 = serde_json::json!({
+                    "model": model,
+                    "stream": true,
+                    "conversation_id": conv_id2,
+                    "messages": [
+                        {"role": "system", "content": "You are a helpful assistant."},
+                        {"role": "user", "content": "hi"}
+                    ],
+                    "tools": tools,
+                });
+                let Ok(body2_bytes) = serde_json::to_vec(&body2) else {
+                    state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 探针体序列化失败，归因未知",
+                    );
+                    return;
+                };
+                match probe_send_classify(
+                    &state,
+                    &creds,
+                    &conv_id2,
+                    &body2_bytes,
+                    "·二分第二步",
+                ) {
+                    Some(true) => state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 结论：极简句表+原工具集仍被拦 → 工具集通道嫌疑（system 句表清洗覆盖不到 tools 工具名/描述）→ UI「工具别名」tab 布防特征工具名或核对别名覆盖，句表加规则对此无效",
+                    ),
+                    Some(false) => state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 结论：原工具集放行 → 漏网指纹在句表/正文通道 → 按指纹样本+残留自检继续句表热更新",
+                    ),
+                    None => state.logger.log_sched_event(
+                        "[11128 归因探针·二分第二步] 探针响应异常，归因未知（第一步结论不变：内容残留嫌疑）",
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// 探针发送+分类公共体（issue #240 从两步探针抽取）：发一次探针请求并按 11128
+/// 判定，返回 Some(true)=被拦 / Some(false)=通过 / None=归因未知。判定只走
+/// is_illegal_channel_error（"code":11128 键值精确匹配 + 英文关键词——裸匹配
+/// 数字 11128 会与 usage 帧 token 计数误撞，retry.rs 既定口径）
+fn probe_send_classify(
+    state: &WbView,
+    creds: &WbCreds,
+    conv_id: &str,
+    body_bytes: &[u8],
+    stage: &str,
+) -> Option<bool> {
+    match wb_upstream::make_wb_request(creds, conv_id, body_bytes) {
         Ok(reader) => {
             // HTTP 200：11128 亦可能以 SSE 错误帧形态下发（issue #123 实证）；
-            // 极简请求响应极短，读到 EOF 扫全文即可。判定只走
-            // is_illegal_channel_error（"code":11128 键值精确匹配 + 英文关键词）
-            // ——裸匹配数字 11128 会与 usage 帧 token 计数误撞（retry.rs 既定口径）
+            // 探针请求响应极短，读到 EOF 扫全文即可
             let mut reader = std::io::BufReader::new(reader);
             let mut text = String::new();
             // 审查修复（2026-11-20，Medium）：读取中途失败（text 可能截断）或 EOF 但
@@ -822,31 +860,25 @@ fn probe_11128_probe_run(state: WbView, creds: WbCreds, model: String) {
             // 嫌疑」——网络/响应异常一律归因未知，防把排查方向误导到「继续加清洗规则」
             //（与函数自声明的「自身网络/响应异常 → 归因未知不落结论」原则一致）
             if reader.read_to_string(&mut text).is_err() || text.trim().is_empty() {
-                state
-                    .logger
-                    .log_sched_event("[11128 归因探针] 响应读取失败或为空响应，归因未知");
-                return;
+                state.logger.log_sched_event(&format!(
+                    "[11128 归因探针{stage}] 响应读取失败或为空响应，归因未知"
+                ));
+                return None;
             }
-            super::retry::is_illegal_channel_error(&text)
+            Some(super::retry::is_illegal_channel_error(&text))
         }
         Err((code, ref msg, _)) => {
             if code == 400 && super::retry::is_illegal_channel_error(msg) {
-                true
+                Some(true)
             } else {
                 // 非 11128 上游错误（401/429/5xx…）：探针结论未知，不误导归因
                 state.logger.log_sched_event(&format!(
-                    "[11128 归因探针] 探针收到非 11128 上游错误（HTTP {code}），归因未知"
+                    "[11128 归因探针{stage}] 探针收到非 11128 上游错误（HTTP {code}），归因未知"
                 ));
-                return;
+                None
             }
         }
-    };
-    let verdict = if blocked {
-        "[11128 归因探针] 结论：同号新会话极简规范请求仍被拦（无工具/零指纹内容）→ 账号/池维度标记嫌疑；建议换号或换池对照验证（内容路线无需再加规则）"
-    } else {
-        "[11128 归因探针] 结论：同号新会话极简规范请求通过 → 内容残留嫌疑；以上方指纹样本+残留自检定位漏网句，UI「指纹清洗」tab 热更新规则"
-    };
-    state.logger.log_sched_event(verdict);
+    }
 }
 
 // ==================== 错误分类（WB 上游） ====================
@@ -859,12 +891,6 @@ pub fn classify_wb_error(code: i64, msg: &str) -> ErrKind {
     // SoftRate 60s），削弱读超时/慢上游的熔断恢复能力
     if super::is_transport_read_err(code, msg) {
         return ErrKind::Server;
-    }
-    // 上游偷换模型（issue #217）：该池对这个模型不可用，**与账号质量无关**——
-    // 归 None 不冷却账号（同 4001 口径）。若误归 Server/SoftRate，会把套餐级
-    // 限制当成账号故障，池小的时候直接饿死成 503 no healthy account
-    if super::is_model_downgrade(code, msg) {
-        return ErrKind::None;
     }
     // 审查修复（M1）：4001/模型级豁免——模型在当前 function 下不可用是模型问题
     // 非账号问题（与 mod.rs classify_error/classify_solo_error 同口径），返回 None
@@ -1048,7 +1074,7 @@ fn race_first_byte(
     tried: &HashSet<String>,
     allowed: Option<&HashSet<String>>,
     dedicated: Option<&str>,
-) -> Result<RaceWin, ()> {
+) -> Result<RaceWin, wb_upstream::FirstByteFail> {
     let hedge_ms = state.route_hedge_ms();
     // issue #138：对冲关闭（hedge_ms==0）或大 body（> HEDGE_SKIP_BODY_BYTES，
     // 对冲需 converted.to_vec() 全量快照 + 按 hedge 账号重建缓存键（H3），
@@ -1138,13 +1164,13 @@ fn race_first_byte(
                 read_slot: out.read_slot,
             })
         }
-        Err(()) => {
+        Err(fail) => {
             // 审查修复（L2）：双败时对冲侧同样记 Server 错误（主侧由调用方按
             // picked.uid 记，与本处对齐）——失败请求留失败痕迹，账单可解释
             if let Some(huid) = hedge_uid_cell.borrow().as_deref() {
                 state.route_pool().note_error(huid, ErrKind::Server);
             }
-            Err(())
+            Err(fail)
         }
     }
 }
@@ -1932,7 +1958,7 @@ pub(crate) fn run_wb_stream(
     // 子 Key 限定上游不含粘性账号时忽略粘性；
     // issue #206：粘性账号对该模型冷却中同样不锁定（绑定是路由优化不是
     // 强制，冷却期正常让位走轮换，防 429 期间固定打同一账号）
-    let sticky0: Option<(String, String)> = state
+    let sticky0: Option<(String, String, bool)> = state
         .sticky_resolve(&sticky_key, now_ts())
         .and_then(|b| {
             if allowed_set.as_ref().map_or(false, |a| !a.contains(&b.uid)) {
@@ -1945,20 +1971,21 @@ pub(crate) fn run_wb_stream(
             state
                 .route_pool()
                 .pick_by_uid(&b.uid, false)
-                .map(|_| (b.uid, b.conv_id))
+                .map(|_| (b.uid, b.conv_id, b.explicit))
         });
-    let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _)| u.clone());
+    let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
     let sticky_conv: String = sticky0
         .as_ref()
-        .map(|(_, c)| c.clone())
+        .map(|(_, c, _)| c.clone())
         .unwrap_or_default();
-    // 首选：粘性 > 专一绑定 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位）
+    // 首选：粘性 > 专一绑定 > 调度策略（F-77④：粘性账号 busy 且有空闲候选时让位；
+    // 2026-11-23：指纹绑定到期让位见 pick_sticky_yield，显式绑定不让位）
     let mut first_pick: Option<PickedAccount> = sticky0
         .as_ref()
-        .and_then(|(u, _)| {
+        .and_then(|(u, _, explicit)| {
             state
                 .route_pool()
-                .pick_sticky_yield(u, allowed_set.as_ref(), false)
+                .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -1984,8 +2011,6 @@ pub(crate) fn run_wb_stream(
     // 判定用累计值，跨轮不重置（口径 =「累计发起过上游请求的账号次数」）。
     let mut budget_used: u32 = 0;
     let mut empty_hits: usize = 0; // 空完成计数：轮换耗尽收尾区分指纹拦截与账号耗尽
-    // 上游偷换模型计数（issue #217）：耗尽收尾区分「套餐不覆盖该模型」与「账号耗尽」
-    let mut downgrade_hits: usize = 0;
     // PR #162：传输掐断计数——全池被掐时耗尽收尾改报传输掐断而非误报无健康账号
     let mut cut_hits: usize = 0;
     let mut last_11128_sample: Option<String> = None; // 11128 诊断样本按请求去重
@@ -2058,14 +2083,13 @@ pub(crate) fn run_wb_stream(
                     // wb_template_map.json），否则维持原文案；code 保持 no_healthy_account
                     let (healthy_total, _) = state.route_pool().selectable_stats_in(None, false);
                     let (hard_credit_cnt, _) = state.route_pool().hard_credit_stats();
-                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_downgrade(
+                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_transport_cut(
                         state.pool_label(),
                         empty_hits,
                         tried.len(),
                         healthy_total,
                         hard_credit_cnt,
                         cut_hits,
-                        downgrade_hits,
                     );
                     // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导（指纹拦截）
                     // 才标记，TTL 内同池新请求直接激进起步，不再从零试探烧账号
@@ -2148,12 +2172,10 @@ pub(crate) fn run_wb_stream(
 
         // 上游会话 id：粘性命中复用，否则新生成（成功后绑定）
         let is_sticky_hit = sticky_uid.as_deref() == Some(picked.uid.as_str()) && !sticky_conv.is_empty();
-        // 粘性命中复用已有 conv_id；否则**从会话键稳定派生**（issue #218：随机
-        // conv_id ⇒ prompt_cache_key 每次都变 ⇒ 上游前缀缓存永不命中）
         let conv_id = if is_sticky_hit {
             sticky_conv.clone()
         } else {
-            stable_conv_id(&sticky_key.cache_key()).unwrap_or_else(gen_conv_id)
+            gen_conv_id()
         };
 
         let catalog = super::wb_catalog::load(&state.data_dir);
@@ -2230,7 +2252,53 @@ pub(crate) fn run_wb_stream(
                         dedicated.as_deref(),
                     ) {
                         Ok(w) => w,
-                        Err(()) => {
+                        Err(fail) => {
+                            // issue #213 P3-3：TTFT 首字超时降级——首字等待超时
+                            //（F-34，上游零字节）说明请求慢/上游通道差，而非账号
+                            // 故障：不再按 Server 错误冷却账号烧池，改投聚合内核
+                            // 完成剩余生命周期（客户端零流出恒可无损换号，聚合自带
+                            // 逐轮首字超时 + 预算重开）。0 = 关闭降级，保持既有语义
+                            //（冷却 + 换号继续流式）。伪流式开关开时流式路径不会被
+                            // 走到，与此无交互。
+                            //
+                            // 审查修复（3.9.7）：降级只认 FirstByteFail::Timeout——
+                            // Dead（首行前 IO/EOF，连接即败）是账号侧故障信号，混入
+                            // 降级会导致真坏账号不冷却、聚合还可能粘性重选同一账号
+                            // 多付一个首字窗口。Dead 保持原冷却换号语义。
+                            // docker 适配：上游 run_wb_aggregate_inner 对应本仓库
+                            // wb_aggregate_core（Arc<ApiSharedState> + buddy_ai 入参，
+                            // 返回 Result，Sse 出口错误帧内核内收尾）
+                            if matches!(fail, wb_upstream::FirstByteFail::Timeout)
+                                && state.ttft_fallback_secs() > 0
+                            {
+                                state.logger.log_sched_event(&format!(
+                                    "ttft_fallback 首字超时降级 → 聚合内核 uid={} model={} pool={} secs={}",
+                                    picked.uid,
+                                    model,
+                                    state.pool_label(),
+                                    state.ttft_fallback_secs(),
+                                ));
+                                // guard/记账全量移交聚合内核（含耗尽收尾与 fallback 移交，
+                                // 不落双账）；本函数直接返回，外层 ticker 随闭包结束退出
+                                let _ = wb_aggregate_core(
+                                    state.state.clone(),
+                                    state.buddy_ai,
+                                    body_vec.to_vec(),
+                                    model.to_string(),
+                                    true, // 客户端视角仍是流式请求（记账口径与流式一致）
+                                    start_ts,
+                                    key_id.to_string(),
+                                    guard,
+                                    encoded.clone(),
+                                    fallback.to_vec(),
+                                    AggregateSink::Sse {
+                                        tx: tx.clone(),
+                                        proto,
+                                        chat_id: chat_id.to_string(),
+                                    },
+                                );
+                                return;
+                            }
                             state.route_pool().note_error(&picked.uid, ErrKind::Server);
                             note_model_failure(state, model);
                             break;
@@ -2287,7 +2355,9 @@ pub(crate) fn run_wb_stream(
                                     state.logger.log_request_ttfb(
                                         state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
                                         duration_ms, Some(ttfb_ms), &key_name,
-                                        &state.route_pool().name_of(win_uid), Some(&msg),
+                                        &state.route_pool().name_of(win_uid),
+                                        // issue #213 P3-2：附 cut_kind 分类 + sent 标记（中途被掐）
+                                        Some(&super::transport_cut_note_sent(&msg, true)),
                                     );
                                     return;
                                 }
@@ -2295,18 +2365,6 @@ pub(crate) fn run_wb_stream(
                                 // exhaust_message_with_transport_cut 报传输掐断而非
                                 // 误报 "no healthy account available"（与 trae 池同口径）
                                 cut_hits += 1;
-                                break;
-                            }
-                            // 上游偷换模型（issue #217）：该池对这个模型不可用。
-                            // 不计 empty_hits（那是指纹拦截归因，语义不同），
-                            // 换号继续试（跨池回退可能有效：buddy 降级而 trae 正常）
-                            if super::is_model_downgrade(code, &msg) {
-                                downgrade_hits += 1;
-                                state.logger.log_request_ttfb(
-                                    state.pool_label(), "POST", "/v2/chat/completions", model, true, 200, win_uid,
-                                    duration_ms, Some(ttfb_ms), &key_name,
-                                    &state.route_pool().name_of(win_uid), Some(&msg),
-                                );
                                 break;
                             }
                             if super::is_empty_completion(code, &msg) {
@@ -2547,8 +2605,12 @@ pub(crate) fn run_wb_stream(
                                         // wb_upstream 统一以「刷新请求失败:」前缀返回，对应签到侧
                                         // RefreshFail::Network）≠ 凭证级失效——同样换号不走
                                         // classify，防一次网络抖动把健康账号 SessionDead 踢出轮转；
-                                        // 仅凭证级失效（刷新端点 HTTP 错误）才落下方 classify
-                                        if e.starts_with("刷新请求失败") {
+                                        // 仅凭证级失效（刷新端点 HTTP 错误）才落下方 classify。
+                                        // 交叉审查补口：「刷新响应读取失败」（into_json 解码失败）
+                                        // 同为传输层瞬时故障，一并放行
+                                        if e.starts_with("刷新请求失败")
+                                            || e.starts_with("刷新响应读取失败")
+                                        {
                                             break;
                                         }
                                     }
@@ -2764,7 +2826,7 @@ pub(crate) fn wb_aggregate_core(
         .and_then(|k| k.pool_constraints(state.pool_label()))
         .map_or((None, None), |c| (c.allowed, c.dedicated));
 
-    let sticky0: Option<(String, String)> = state
+    let sticky0: Option<(String, String, bool)> = state
         .sticky_resolve(&sticky_key, now_ts())
         .and_then(|b| {
             if allowed_set.as_ref().map_or(false, |a| !a.contains(&b.uid)) {
@@ -2778,19 +2840,19 @@ pub(crate) fn wb_aggregate_core(
             state
                 .route_pool()
                 .pick_by_uid(&b.uid, false)
-                .map(|_| (b.uid, b.conv_id))
+                .map(|_| (b.uid, b.conv_id, b.explicit))
         });
-    let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _)| u.clone());
+    let sticky_uid: Option<String> = sticky0.as_ref().map(|(u, _, _)| u.clone());
     let sticky_conv: String = sticky0
         .as_ref()
-        .map(|(_, c)| c.clone())
+        .map(|(_, c, _)| c.clone())
         .unwrap_or_default();
     let mut first_pick: Option<PickedAccount> = sticky0
         .as_ref()
-        .and_then(|(u, _)| {
+        .and_then(|(u, _, explicit)| {
             state
                 .route_pool()
-                .pick_sticky_yield(u, allowed_set.as_ref(), false)
+                .pick_sticky_yield(u, allowed_set.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -2815,8 +2877,6 @@ pub(crate) fn wb_aggregate_core(
     // 跨轮累计值判预算，否则 cut/空完成不冷却场景下无限轮换）
     let mut budget_used: u32 = 0;
     let mut empty_hits: usize = 0; // 空完成计数：轮换耗尽收尾区分指纹拦截与账号耗尽
-    // 上游偷换模型计数（issue #217）：耗尽收尾区分「套餐不覆盖该模型」与「账号耗尽」
-    let mut downgrade_hits: usize = 0;
     // PR #162：传输掐断计数（聚合侧对齐流式路径）
     let mut cut_hits: usize = 0;
     let mut last_11128_sample: Option<String> = None; // 11128 诊断样本按请求去重
@@ -2881,14 +2941,13 @@ pub(crate) fn wb_aggregate_core(
                     // 审查 P2：轮换耗尽收尾对齐 routes.rs——空完成主导 → 指纹拦截语义
                     let (healthy_total, _) = state.route_pool().selectable_stats_in(None, false);
                     let (hard_credit_cnt, _) = state.route_pool().hard_credit_stats();
-                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_downgrade(
+                    let (exhaust_msg, exhaust_tag) = super::routes::exhaust_message_with_transport_cut(
                         state.pool_label(),
                         empty_hits,
                         tried.len(),
                         healthy_total,
                         hard_credit_cnt,
                         cut_hits,
-                        downgrade_hits,
                     );
                     // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导才标记
                     super::wb_payload::mark_channel_fp_block(
@@ -2957,7 +3016,7 @@ pub(crate) fn wb_aggregate_core(
         let conv_id = if is_sticky_hit {
             sticky_conv.clone()
         } else {
-            stable_conv_id(&sticky_key.cache_key()).unwrap_or_else(gen_conv_id)
+            gen_conv_id()
         };
 
         let catalog = super::wb_catalog::load(&state.data_dir);
@@ -3022,7 +3081,10 @@ pub(crate) fn wb_aggregate_core(
                         dedicated.as_deref(),
                     ) {
                         Ok(w) => w,
-                        Err(()) => {
+                        Err(_) => {
+                            // 聚合路径无 TTFT 降级：Timeout/Dead 两形态均按原语义
+                            // 冷却换号（Timeout 冷却是本降级机制要逃离的既有行为，
+                            // 流式路径才降级，聚合本就是降级终点）
                             note_wb_error(&state, &picked.uid, &model, ErrKind::Server, None, None);
                             break;
                         }
@@ -3031,7 +3093,7 @@ pub(crate) fn wb_aggregate_core(
                     guard = settle_hedge(&state, &mut win, guard, &picked.uid);
                     let win_uid = win.uid.as_str();
                     let (resp, error_info) =
-                        wb_sse::aggregate(win.lines, &format!("chatcmpl-{}", now_ts()), &model, tool_alias.as_ref());
+                        wb_sse::aggregate(win.lines, &format!("chatcmpl-{}", now_ts()), tool_alias.as_ref());
                     // P2-2：读错误槽合并——掐断时丢弃部分响应（非流式不得把
                     // 截断数据当成功交付，可能含残缺 tool_calls JSON），按流内
                     // 错误换号重试
@@ -3093,7 +3155,9 @@ pub(crate) fn wb_aggregate_core(
                                 state.logger.log_request_ttfb(
                                     state.pool_label(), "POST", "/v2/chat/completions", &model, stream, 200, win_uid,
                                     duration_ms, Some(ttfb_ms), &key_name,
-                                    &state.route_pool().name_of(win_uid), Some(&msg),
+                                    // issue #213 P3-2：附 cut_kind 分类（聚合路径客户端零流出）
+                                    &state.route_pool().name_of(win_uid),
+                                    Some(&super::transport_cut_note(&msg)),
                                 );
                                 // PR #162：cut_hits 计入轮换耗尽归因（与流式路径同口径）
                                 cut_hits += 1;
@@ -3262,8 +3326,11 @@ pub(crate) fn wb_aggregate_core(
                                             break;
                                         }
                                         // 审查修复（第五轮）：传输层瞬时失败同上分流——
-                                        // 「刷新请求失败:」前缀为网络/响应异常，换号不 classify
-                                        if e.starts_with("刷新请求失败") {
+                                        // 「刷新请求失败:」前缀为网络/响应异常，换号不 classify；
+                                        // 交叉审查补口：「刷新响应读取失败」（解码失败）一并放行
+                                        if e.starts_with("刷新请求失败")
+                                            || e.starts_with("刷新响应读取失败")
+                                        {
                                             break;
                                         }
                                     }
@@ -3505,14 +3572,19 @@ pub async fn wb_tool_exec_chat(
                         let read_slot = wb_upstream::new_read_err_slot();
                         let lines = match wb_upstream::lines_with_first_byte_timeout_tracked(reader, read_slot.clone()) {
                             Ok(l) => l,
-                            Err(()) => {
+                            Err(fail) => {
                                 note_wb_error(&state, &picked.uid, &model, ErrKind::Server, None, None);
-                                break Err("上游首字超时".to_string());
+                                break Err(match fail {
+                                    wb_upstream::FirstByteFail::Timeout => "上游首字超时".to_string(),
+                                    wb_upstream::FirstByteFail::Dead => {
+                                        "上游连接失败（首行前 IO 错误/EOF）".to_string()
+                                    }
+                                });
                             }
                         };
                         last_ttfb_ms = Some(ttfb_start.elapsed().as_millis() as u64);
                         let (completion, error_info) =
-                            wb_sse::aggregate(lines, &format!("chatcmpl-{}", now_ts()), &model, tool_alias.as_ref());
+                            wb_sse::aggregate(lines, &format!("chatcmpl-{}", now_ts()), tool_alias.as_ref());
                         // P2-2：读错误槽合并——掐断丢弃部分响应，按轮失败处理
                         let (completion, error_info) =
                             aggregate_with_transport_cut(completion, error_info, &read_slot);
@@ -3523,7 +3595,9 @@ pub async fn wb_tool_exec_chat(
                                 state.logger.log_request_ttfb(
                                     state.pool_label(), "POST", "/v1/responses", &model, stream, 200, &picked.uid,
                                     start_ts.elapsed().as_millis() as u64, last_ttfb_ms, &key_name,
-                                    &state.route_pool().name_of(&picked.uid), Some(&msg),
+                                    // issue #213 P3-2：附 cut_kind 分类（代执行聚合路径）
+                                    &state.route_pool().name_of(&picked.uid),
+                                    Some(&super::transport_cut_note(&msg)),
                                 );
                                 *safe_lock(&state.last_error) =
                                     Some(format!("wb-toolexec uid={} code={} msg={}", picked.uid, code, msg));
@@ -3728,10 +3802,13 @@ pub async fn wb_tool_exec_chat(
                                                 ));
                                             }
                                             // 审查修复（第五轮）：传输层瞬时失败同上分流——
-                                            // 「刷新请求失败:」前缀为网络/响应异常，换号不 classify
-                                            if e.starts_with("刷新请求失败") {
+                                            // 「刷新请求失败:」前缀为网络/响应异常，换号不 classify；
+                                            // 交叉审查补口：「刷新响应读取失败」（解码失败）一并放行
+                                            if e.starts_with("刷新请求失败")
+                                                || e.starts_with("刷新响应读取失败")
+                                            {
                                                 break Err(format!(
-                                                    "wb-toolexec refresh uid={} 刷新暂时失败，本轮换号",
+                                                    "wb-toolexec refresh uid={} 刷新瞬时失败（网络/响应异常），本轮换号",
                                                     picked.uid
                                                 ));
                                             }

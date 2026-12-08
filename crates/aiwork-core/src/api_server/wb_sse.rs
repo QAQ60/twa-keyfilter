@@ -42,10 +42,6 @@ pub enum WbEvent {
         usage: Option<Value>,
         /// 客户端请求 id（原样透传）
         id: String,
-        /// 上游自报的模型名（顶层 `model`）。用于检测「上游偷换模型」
-        /// （issue #217）：请求 deepseek-v4.1-flash 却被换成 hy4flash-free 时，
-        /// 网关此前毫无察觉，直接按 200 成功转发，客户端拿不到内容就无限重发。
-        model: String,
     },
     Error {
         code: i64,
@@ -160,6 +156,28 @@ impl WbSseParser<InterruptibleLines> {
     }
 }
 
+/// 码道（CodeArts）帧内错误码提取：`error_code` 是字符串业务码
+/// （`TM.00001041` / `InferHub.001001005.400` / `ModelArts.81003.401`），
+/// 数值形态解析不了，统一折叠为 1（非 0 即「有错」，数值仅用于
+/// `is_empty_completion` 之类按 0 判空的旧口径安全）。
+/// 返回 (数值码, 原始码字面量)：原始码必须进 message，否则归因与
+/// 分类（并发上限 / 参数错 / 模型抖动）全部丢失。
+fn codearts_error_of(v: &Value) -> Option<(i64, String)> {
+    let raw = v
+        .get("error_code")
+        .and_then(|c| c.as_str().or_else(|| c.as_i64().map(|_| "")))
+        .or_else(|| v.get("errorCode").and_then(Value::as_str))?;
+    if raw.is_empty() {
+        // error_code 为数值形态：视为有错，码值直接取用
+        let n = v.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+        if n == 0 {
+            return None;
+        }
+        return Some((n, n.to_string()));
+    }
+    Some((1, raw.to_string()))
+}
+
 /// 解析单条 data 载荷
 fn parse_data(data: &str) -> Option<WbEvent> {
     let t = data.trim();
@@ -173,9 +191,41 @@ fn parse_data(data: &str) -> Option<WbEvent> {
         Ok(v) => v,
         Err(_) => return None,
     };
+    // 码道错误帧（HTTP 200 + `error_code`/`error_msg`）：上游把并发会话上限
+    // （TM.00001041）、参数不合法（InferHub.001001005）、模型抖动
+    // （ModelArts.81003）等全塞在帧里下发。不认它就会落进下方 Chunk 分支
+    // 产出空 delta → 流结束零内容 → -9901「空完成」，真实原因被彻底吞掉，
+    // 账号还被误计 Server 熔断 30 分钟。只对「无 choices」的帧生效，
+    // 带正文的 chunk 不受影响。
+    if v.get("choices").map_or(true, |c| c.is_null()) {
+        if let Some((code, raw)) = codearts_error_of(&v) {
+            let detail = v
+                .get("error_msg")
+                .or_else(|| v.get("errorMsg"))
+                .or_else(|| v.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("upstream error");
+            return Some(WbEvent::Error {
+                code,
+                msg: format!("{raw} {detail}").trim().to_string(),
+            });
+        }
+    }
     // 错误帧：{"error": {...}}（与 OpenAI 一致；兼容顶层 code/message）。
     // filter null：{"error": null} 非错误帧（部分网关心跳形态），不得产生伪错误
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+        // 码道偶尔把 error_code/error_msg 再包一层 error
+        if let Some((code, raw)) = codearts_error_of(err) {
+            let detail = err
+                .get("error_msg")
+                .or_else(|| err.get("message"))
+                .and_then(|m| m.as_str())
+                .unwrap_or("upstream error");
+            return Some(WbEvent::Error {
+                code,
+                msg: format!("{raw} {detail}").trim().to_string(),
+            });
+        }
         let msg = err
             .get("message")
             .or_else(|| err.get("msg"))
@@ -225,58 +275,7 @@ fn parse_data(data: &str) -> Option<WbEvent> {
         .to_string();
     let usage = v.get("usage").filter(|u| u.is_object()).cloned();
     let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
-    // 上游自报模型（issue #217）：用于检测偷换模型，空串 = 上游未声明
-    let model = v.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string();
-    Some(WbEvent::Chunk { delta, finish, usage, id, model })
-}
-
-/// 「上游偷换模型」检测（issue #217）。
-///
-/// ## 为什么需要它
-///
-/// 2026-11-29 实测：绑 buddy 池的 key 请求 `deepseek-v4.1-flash`（x0.11），
-/// 上游实际用 `hy4flash-free`（免费）跑，且 `content` 为空、token 全耗在
-/// `reasoning_content`。上游返回的是 **HTTP 200**，网关完全不知情、照常转发，
-/// 于是客户端判定「空回复」→ 自动重发 → 每轮都空 → 无限重试。
-/// 后果：Buddy 后台出现成排重复记录，用户只看得到「积分莫名被扣」。
-///
-/// ## 判定口径（**宁可漏判，不可错杀**）
-///
-/// - 上游未声明 model（空串）⇒ **不判定**：很多上游不返回该字段，不能当降级；
-/// - 统一 canonical 归一（trim + lowercase）后相等 ⇒ 正常；
-/// - 已知别名对（如 `kimi-k3` / `kimi-k3-1`）由调用方不传别名表，故此处只做
-///   严格相等——别名在本仓目录里本就是两条独立 id，会真的路由到不同上游模型。
-///
-/// 返回 `Some(上游模型)` 表示确认降级。
-pub(crate) fn detect_model_downgrade(requested: &str, upstream: &str) -> Option<String> {
-    let up = upstream.trim();
-    if up.is_empty() {
-        return None;
-    }
-    let req = super::unified_catalog::canonical_id(requested);
-    if req.is_empty() {
-        return None;
-    }
-    if req == super::unified_catalog::canonical_id(up) {
-        return None;
-    }
-    // 同一模型的书写变体不算降级（实测：请求 `hy4flash-free`，上游自报
-    // `hy4-flash-free` —— 分隔符与后缀顺序不同，是同一个模型）。
-    // 归一化：去 `-`/`_`/空格 + 小写后比较；仍不等才算真降级。
-    if squash(req.as_str()) == squash(up) {
-        return None;
-    }
-    Some(up.to_string())
-}
-
-/// 模型名归一（去分隔符 + 小写）：仅用于「同一模型的书写变体」比对。
-/// 注意**不能**用它决定路由——`hy4flash` 与 `hy4flash-free` 去分隔符后仍不同，
-/// 真正的不同模型不会被误并。
-fn squash(s: &str) -> String {
-    s.chars()
-        .filter(|c| !matches!(c, '-' | '_' | ' ' | '.'))
-        .flat_map(|c| c.to_lowercase())
-        .collect()
+    Some(WbEvent::Chunk { delta, finish, usage, id })
 }
 
 type Sender = tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>;
@@ -353,8 +352,6 @@ pub fn stream_forward_ex(
     let mut has_content = false;
     let mut usage: Option<Value> = None;
     let mut error_info: Option<(i64, String)> = None;
-    // 上游偷换模型只判一次（issue #217）：取首个非空 model 声明后置位
-    let mut downgrade_checked = false;
 
     macro_rules! send {
         ($s:expr) => {
@@ -648,23 +645,7 @@ pub fn stream_forward_ex(
                 }
                 break;
             }
-            Some(WbEvent::Chunk { delta, finish, usage: u, id, model: up_model }) => {
-                // 上游偷换模型检测（issue #217）：必须在**发出任何字节前**判——
-                // 一旦已向客户端流出内容，就无法再改判为降级错误（客户端已收到
-                // 不属于该模型的输出）。取首个非空声明即可判定，命中即中止转发。
-                if !downgrade_checked {
-                    downgrade_checked = true;
-                    if let Some(up) = detect_model_downgrade(model, &up_model) {
-                        let msg = format!(
-                            "上游偷换模型：请求 {model}，上游实际使用 {up}（该池对该模型不可用，\
-                             内容/计费都与请求模型不符；请改用其它模型或切换账号）"
-                        );
-                        // 未发出任何字节 ⇒ 交调用方按「可换号重试」处理（error_info
-                        // 分支），不冒充流内错误、不发 message_start
-                        error_info = Some((super::UPSTREAM_MODEL_DOWNGRADE_CODE, msg));
-                        break;
-                    }
-                }
+            Some(WbEvent::Chunk { delta, finish, usage: u, id }) => {
                 if !finish.is_empty() {
                     last_finish = finish.clone();
                 }
@@ -1044,12 +1025,9 @@ pub fn stream_forward(
 
 /// 非流式聚合：WB SSE → 内部 OpenAI completion（tool_calls 按 index 合并）
 /// 返回 (completion|None, error|None)
-/// `model` 是客户端请求的模型名，原样回填响应 `model` 字段（此前硬写空串，
-/// 客户端/SDK 无法据响应判定实际服务的模型）。
 pub fn aggregate<L: Iterator<Item = String>>(
     lines: L,
     chat_id: &str,
-    model: &str,
     tool_alias: Option<&ToolAliasReverse>,
 ) -> (Option<Value>, Option<(i64, String)>) {
     let mut parser = WbSseParser::new(lines);
@@ -1057,8 +1035,6 @@ pub fn aggregate<L: Iterator<Item = String>>(
     let mut reasoning = String::new();
     let mut finish = String::new();
     let mut usage: Option<Value> = None;
-    // 上游自报模型与请求不符（issue #217）：命中后立即停止聚合，按降级错误上抛
-    let mut up_declared: Option<String> = None;
     // index → (id, name, args)
     let mut tools: BTreeMap<i64, (String, String, String)> = BTreeMap::new();
 
@@ -1067,14 +1043,7 @@ pub fn aggregate<L: Iterator<Item = String>>(
             None => break,
             Some(WbEvent::Done) => break,
             Some(WbEvent::Error { code, msg }) => return (None, Some((code, msg))),
-            Some(WbEvent::Chunk { delta, finish: f, usage: u, model: up_model, .. }) => {
-                // 上游偷换模型检测（issue #217）：取首个非空声明，命中即中断聚合
-                if up_declared.is_none() {
-                    if let Some(up) = detect_model_downgrade(model, &up_model) {
-                        up_declared = Some(up);
-                        break;
-                    }
-                }
+            Some(WbEvent::Chunk { delta, finish: f, usage: u, .. }) => {
                 if let Some(x) = u {
                     usage = Some(x);
                 }
@@ -1124,19 +1093,6 @@ pub fn aggregate<L: Iterator<Item = String>>(
         }
     }
 
-    // 降级确认：不交付任何部分响应——上游换模型跑出来的内容不属于请求的模型
-    if let Some(up) = up_declared {
-        return (
-            None,
-            Some((
-                super::UPSTREAM_MODEL_DOWNGRADE_CODE,
-                format!(
-                    "上游偷换模型：请求 {model}，上游实际使用 {up}（该池对该模型不可用，                     内容/计费都与请求模型不符；请改用其它模型或切换账号）"
-                ),
-            )),
-        );
-    }
-
     let mut message = json!({"role": "assistant", "content": content});
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
@@ -1159,7 +1115,7 @@ pub fn aggregate<L: Iterator<Item = String>>(
         "id": chat_id,
         "object": "chat.completion",
         "created": now_ts(),
-        "model": model,
+        "model": "",
         "choices": [{ "index": 0, "message": message, "finish_reason": if finish.is_empty() { "stop" } else { &finish } }],
     });
     if let Some(u) = usage {
@@ -1506,7 +1462,6 @@ mod tests {
                 "",
             ]),
             "chat-1",
-            "test-model",
             None,
         );
         let (resp, err) = out;
@@ -1525,7 +1480,6 @@ mod tests {
         let (resp, err) = aggregate(
             lines(&["data: {\"error\":{\"message\":\"boom\",\"code\":9}}", ""]),
             "c",
-            "test-model",
             None,
         );
         assert!(resp.is_none());
@@ -1534,7 +1488,7 @@ mod tests {
 
     #[test]
     fn converters_roundtrip() {
-        let (resp, _) = aggregate(lines(&["data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}", "data: [DONE]", ""]), "c1", "test-model", None);
+        let (resp, _) = aggregate(lines(&["data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}", "data: [DONE]", ""]), "c1", None);
         let v = resp.unwrap();
         let anth = completion_to_anthropic(&v, "msg_1", "glm-5.3", None);
         assert_eq!(anth["type"], json!("message"));
@@ -1862,70 +1816,6 @@ mod tests {
     }
 
     /// 缓存读 tokens 宽口径提取：主形态、别名、嵌套兜底、正值过滤
-    // ==================== 上游偷换模型检测（issue #217） ====================
-
-    /// 判定口径：大小写不敏感 + trim；上游未声明（空串）一律不判降级。
-    #[test]
-    fn detect_model_downgrade_caliber() {
-        // 真实故障形态：请求 deepseek-v4.1-flash，上游跑 hy4flash-free
-        assert_eq!(
-            detect_model_downgrade("deepseek-v4.1-flash", "hy4flash-free"),
-            Some("hy4flash-free".to_string())
-        );
-        // 大小写 / 空白差异不算降级（canonical 归一）
-        assert_eq!(detect_model_downgrade("GLM-5.3", " glm-5.3 "), None);
-        // 上游未声明 ⇒ 不判（多数上游不返回该字段，不能当降级错杀）
-        assert_eq!(detect_model_downgrade("glm-5.3", ""), None);
-        assert_eq!(detect_model_downgrade("glm-5.3", "   "), None);
-        // 请求名为空 ⇒ 无从比较，不判
-        assert_eq!(detect_model_downgrade("", "hy4flash-free"), None);
-    }
-
-    /// 聚合出口：命中降级后**不得交付部分响应**，必须上抛哨兵错误。
-    #[test]
-    fn aggregate_rejects_downgraded_model() {
-        // 上游首帧就自报 hy4flash-free，内容虽非空也不得交付
-        let src = lines(&[
-            "data: {\"id\":\"x\",\"model\":\"hy4flash-free\",\"choices\":[{\"delta\":{\"content\":\"你\"}}]}",
-            "",
-            "data: [DONE]",
-            "",
-        ]);
-        let (resp, err) = aggregate(src, "c1", "deepseek-v4.1-flash", None);
-        assert!(resp.is_none(), "降级响应不得作为成功交付");
-        let (code, msg) = err.expect("必须上抛哨兵");
-        assert_eq!(code, super::super::UPSTREAM_MODEL_DOWNGRADE_CODE);
-        assert!(msg.contains("hy4flash-free"), "错误信息要点明上游实际模型：{msg}");
-    }
-
-    /// 模型一致时正常聚合（回归：不得把正常响应误判为降级）。
-    #[test]
-    fn aggregate_accepts_matching_model() {
-        let src = lines(&[
-            "data: {\"id\":\"x\",\"model\":\"glm-5.3\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}",
-            "",
-            "data: [DONE]",
-            "",
-        ]);
-        let (resp, err) = aggregate(src, "c1", "glm-5.3", None);
-        assert!(err.is_none(), "{err:?}");
-        assert_eq!(resp.unwrap()["choices"][0]["message"]["content"], "好");
-    }
-
-    /// 上游不声明 model 字段时不得误判（回归护栏）。
-    #[test]
-    fn aggregate_no_downgrade_when_upstream_omits_model() {
-        let src = lines(&[
-            "data: {\"id\":\"x\",\"choices\":[{\"delta\":{\"content\":\"好\"}}]}",
-            "",
-            "data: [DONE]",
-            "",
-        ]);
-        let (resp, err) = aggregate(src, "c1", "deepseek-v4.1-flash", None);
-        assert!(err.is_none(), "上游未声明 model 不能判降级：{err:?}");
-        assert!(resp.is_some());
-    }
-
     #[test]
     fn cached_tokens_of_wide_caliber() {
         // 主形态：WB token_usage（glm 抓包实证）
@@ -2183,5 +2073,93 @@ mod tests {
         }
         assert!(body.contains("\"name\":\"mcp__node_repl__js\""));
         assert!(!body.contains("\"namespace\""));
+    }
+
+    /// CodeArts 错误帧（HTTP 200 + `error_code`/`error_msg`）必须识别为流内错误。
+    /// 漏认时落进 Chunk 空 delta → 流结束零内容 → -9901「空完成」，上游真实原因
+    /// （会话并发上限 / 参数不合法 / 模型抖动）被彻底吞掉，账号还会被误计
+    /// Server 熔断 30 分钟。
+    #[test]
+    fn parse_data_recognizes_codearts_error_frame() {
+        match parse_data(
+            r#"{"error_code":"TM.00001041","error_msg":"并发会话数已达上限(3个)，请关闭部分会话后重试。","request_id":"r1"}"#,
+        ) {
+            Some(WbEvent::Error { msg, .. }) => {
+                assert!(msg.contains("TM.00001041"), "码值必须留在 message 里供归因: {msg}");
+                assert!(msg.contains("并发会话数已达上限"), "{msg}");
+            }
+            other => panic!("CodeArts 错误帧必须识别为 Error，实际 {other:?}"),
+        }
+        // 嵌套在 error 里的 error_code/error_msg 同口径
+        match parse_data(r#"{"error":{"error_code":"InferHub.001001005.400","error_msg":"The request param is invalid"}}"#) {
+            Some(WbEvent::Error { msg, .. }) => {
+                assert!(msg.contains("InferHub.001001005.400"), "{msg}");
+                assert!(msg.contains("param is invalid"), "{msg}");
+            }
+            other => panic!("嵌套 error 包裹必须识别为 Error，实际 {other:?}"),
+        }
+        // 正常 chunk（带 choices）不得被误判为错误
+        assert!(matches!(
+            parse_data(r#"{"choices":[{"delta":{"content":"hi"}}],"id":"c1"}"#),
+            Some(WbEvent::Chunk { .. })
+        ));
+    }
+
+    /// 端到端：码道流内错误帧（零正文）必须原样上抛真实错误，而不是退化成
+    /// -9901「空完成」。这是用户侧症状的**精确复现**——上游 HTTP 200 + 一帧
+    /// error_code 之后直接 EOF 时，修复前调用方只看到「零内容」。
+    #[test]
+    fn codearts_error_frame_surfaces_real_error_not_empty_completion() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let src = lines(&[
+            "data: {\"error_code\":\"TM.00001041\",\"error_msg\":\"并发会话数已达上限(3个)，请关闭部分会话后重试。\"}",
+            "",
+        ]);
+        let (err, sent_any, failed_inline, _u) = stream_forward_ex(
+            src, &tx, crate::api_server::routes::Protocol::OpenAi, "chat-3", "deepseek-v4.1-flash",
+            &HashSet::new(), None,
+        );
+        let (code, msg) = err.expect("流内错误帧必须上抛错误（未流出任何内容）");
+        assert!(
+            !crate::api_server::is_empty_completion(code, &msg),
+            "不得退化成空完成哨兵：code={code} msg={msg}"
+        );
+        assert!(msg.contains("TM.00001041"), "真实错误码必须保留: {msg}");
+        assert!(msg.contains("并发会话数已达上限"), "真实原因必须保留: {msg}");
+        assert!(!sent_any, "首帧即错误，不得向客户端下发内容帧");
+        assert!(!failed_inline);
+        // 客户端一个字节都没收到（错误在换号重试前不下发）
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// 对照：真正零内容的 EOF（影子风控）仍必须走 -9901 哨兵换号重试，
+    /// 本次修复不得把「上游确实什么都没给」误判成业务错误。
+    #[test]
+    fn silent_eof_still_yields_empty_completion_sentinel() {
+        let (tx, _rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
+        let src = lines(&["", ""]);
+        let (err, sent_any, failed_inline, _u) = stream_forward_ex(
+            src, &tx, crate::api_server::routes::Protocol::OpenAi, "chat-4", "m", &HashSet::new(), None,
+        );
+        let (code, msg) = err.expect("零内容 EOF 必须上抛哨兵");
+        assert_eq!(code, crate::api_server::EMPTY_COMPLETION_CODE);
+        assert!(crate::api_server::is_empty_completion(code, &msg));
+        assert!(!sent_any && !failed_inline);
+    }
+
+    /// 非流式聚合路径同口径：错误帧必须让 aggregate 返回错误而非空 completion
+    #[test]
+    fn aggregate_reports_codearts_error_frame() {
+        let (resp, err) = aggregate(
+            lines(&[
+                "data: {\"error_code\":\"InferHub.001001005.400\",\"error_msg\":\"The request param is invalid\"}",
+                "",
+            ]),
+            "chat-5",
+            None,
+        );
+        assert!(resp.is_none(), "错误帧不得被聚合成空 completion");
+        let (_code, msg) = err.expect("必须返回错误");
+        assert!(msg.contains("InferHub.001001005.400"), "{msg}");
     }
 }

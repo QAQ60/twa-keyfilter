@@ -50,8 +50,7 @@ jobs:
 
   build-push:
     name: 构建并推送镜像（GHCR）
-    # 与 rust/web 并行：镜像构建不再等门禁。门禁失败时 merge 不执行，
-    # 因此镜像不会被贴上 latest 等标签，线上不会拿到未过测的构建
+    needs: [rust, web]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -118,9 +117,7 @@ jobs:
 
   merge:
     name: 合并多架构 manifest（GHCR）
-    # 门禁在此收口：rust/web 任一失败 → 本 job 不执行 → 镜像不打任何 tag
-    # （build-push 推的是 push-by-digest，无 tag，无法被部署引用）
-    needs: [rust, web, build-push]
+    needs: build-push
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:

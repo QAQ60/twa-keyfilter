@@ -14,7 +14,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use super::custom_route;
 use super::dispatch::{self, DispatchError, TargetPool};
 use super::efforts;
-use super::models_sync;
 use super::retry::{retry_plan, RetryAction};
 use super::sse;
 use super::unified_catalog;
@@ -136,6 +135,9 @@ impl Drop for DoneSignal {
 enum AggregateFail {
     NoHealthy(String),
     Upstream(u16, String),
+    /// F-81 跨池移交已成功（仅 Sse 出口）：剩余流生命周期已移交接收池，
+    /// 调用方无需任何收尾（错误帧/HTTP 错误均不再发）
+    Transferred,
 }
 
 // ==================== Handlers ====================
@@ -155,16 +157,29 @@ fn internal_error_response() -> Response {
 
 /// T5.2/F-61 四段模型路由解析（别名→规则→系列通配→后缀）+ T5.6③ 后台任务降级。
 /// 返回 (最终模型, 路由级 effort 注入提示)；全未命中目录 → None（走 SOLO 上游）。
+/// `model_lock`：issue #239 请求级逃生口（header/body 均在 responses_api 调用点
+/// 解析后传入；responses_to_chat 投影会丢未知字段，锁判定不得依赖 chat_body）。
+/// 锁定后跳过两个降档分支，指定模型刚性透传。
 fn resolve_wb_target(
     state: &ApiSharedState,
     model: &str,
     body: &Value,
+    model_lock: bool,
 ) -> Option<(String, Option<String>)> {
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
-    let r = wb_model_route::resolve(&cfg, &catalog, model);
     // Intl 目录动态化（2026-10-15）：动态抓取结果优先，缺失回落内置静态表
+    // 先于 resolve 加载：Intl 直连判定（⓪）需要它（见 resolve_with_intl 注释）
     let intl_catalog = wb_catalog::buddy_ai_load(&state.data_dir);
+    let intl_on = state
+        .buddy_ai_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let r = wb_model_route::resolve_with_intl(
+        &cfg,
+        &catalog,
+        if intl_on { Some(&intl_catalog) } else { None },
+        model,
+    );
     // 审查修复：CN 目录未命中并查 Intl 目录（/v1/responses 同 dispatch 源判定，
     // Intl 专属 id 如 deepseek-v4.1-flash 不得 404）；Intl 专属命中跳过 CN 目录降级
     //（降级候选发往 buddy-ai 池上游不存在）
@@ -182,23 +197,36 @@ fn resolve_wb_target(
     // issue #26 白名单感知：降级候选 ∩ 白名单为空则跳过降级（原模型已过端点准入）
     let whitelist = unified_catalog::load_whitelist(&state.data_dir);
     let in_wl = |m: &str| unified_catalog::whitelist_allows(&whitelist, m);
+    // 审查 #19 对齐 dispatch 口径（issue #239 批次审查补齐）：/v1/responses 在
+    // wb 关 + 国际档开时整请求走 buddy-ai 池，双收录模型的降级候选若仅 CN 收录
+    // （如 hy4-preview），发往国际上游模型不存在——国际档开启且路由模型双收录时
+    // 候选须同时被 Intl 目录收录（t38/t38a 同语义：单收录路由模型不误伤，国际档
+    // 关闭时 buddy-ai 池不可用、CN 专属低价候选不得被排除）
+    let buddy_in_both = wb_catalog::find(&intl_catalog, &r.model).is_some()
+        || wb_catalog::find(&intl_catalog, model).is_some();
+    let in_wl_intl = |m: &str| {
+        in_wl(m)
+            && (!intl_on || !buddy_in_both || wb_catalog::find(&intl_catalog, m).is_some())
+    };
     let (downgrade_reason, final_model) = if !intl_only
+        && !model_lock
         && state.wb_bg_downgrade.load(std::sync::atomic::Ordering::Relaxed)
         && wb_model_route::is_background_task(body)
     {
         (
             "bg",
-            wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl)
+            wb_model_route::cheapest_catalog_model_filtered(&catalog, &in_wl_intl)
                 .unwrap_or(r.model.clone()),
         )
     } else if !intl_only
+        && !model_lock
         && state.wb_longctx_downgrade.load(std::sync::atomic::Ordering::Relaxed)
         && wb_model_route::estimate_input_tokens(body)
             >= wb_model_route::LONGCTX_TOKEN_THRESHOLD
     {
         (
             "longctx",
-            wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl)
+            wb_model_route::flash_catalog_model_filtered(&catalog, &in_wl_intl)
                 .unwrap_or(r.model.clone()),
         )
     } else {
@@ -323,7 +351,7 @@ fn inject_trae_outbound(
     // Trae 页「长上下文」开关（context_window::trae_wants_max）与 `-max` 入口为「或」关系：
     // 开关只能开启、不关闭显式 -max；同受 Max Mode 支持表门控
     let inject_max = (max_mode_hint || ctx_max)
-        && models_sync::trae_max_mode_supported(data_dir, &unified_catalog::canonical_id(model));
+        && efforts::trae_max_mode_supported(&unified_catalog::canonical_id(model));
     let rewrite_model = requested_model != model;
     if wire.is_none() && !inject_max && !rewrite_model {
         return body_vec;
@@ -398,6 +426,13 @@ pub(crate) fn dispatch_error_response(
                 "qoder_upstream_disabled",
                 "invalid_request_error",
             ),
+            DispatchError::CodeArtsDisabled => (
+                StatusCode::BAD_REQUEST,
+                "codearts",
+                "该模型属 CodeArts 上游，但 CodeArts 上游未启用（api_pool.json codearts_enabled）".to_string(),
+                "codearts_upstream_disabled",
+                "invalid_request_error",
+            ),
             DispatchError::TraeDisabled => (
                 StatusCode::BAD_REQUEST,
                 "trae",
@@ -417,6 +452,17 @@ pub(crate) fn dispatch_error_response(
                     "model {model} cooling down, retry after {rem}s（当前无跨池回退可用：该模型仅此上游或无后续可用源；如需自动切池，可在 API 服务页「资源总览」的 per_model 模型绑定池中为该模型配置备用上游池）"
                 ),
                 "model_cooldown",
+                "rate_limit_error",
+            ),
+            DispatchError::PoolCooling(pool, secs) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                pool.as_str(),
+                format!(
+                    "pool {} accounts are temporarily rate-limited upstream, retry after {}s（上游限流，非账号故障；退避后重试即可）",
+                    pool.as_str(),
+                    secs
+                ),
+                "pool_cooling",
                 "rate_limit_error",
             ),
             DispatchError::NoHealthy(pool, candidates) => (
@@ -526,41 +572,11 @@ pub(crate) fn exhaust_message_with_transport_cut(
             "TRANSPORT_CUT",
         );
     }
-    let (mut msg, tag) =
-        exhaust_message_without_cut(pool, empty_hits, rotated, healthy_total, hard, 0);
+    let (mut msg, tag) = exhaust_message_without_cut(pool, empty_hits, rotated, healthy_total, hard);
     if cut_hits > 0 && rotated > 0 {
         msg.push_str(&format!(
             "; {cut_hits} transport cut(s) across {rotated} rotated accounts (upstream connection closed mid-response, account/model agnostic — retry later or check local network/proxy)"
         ));
-    }
-    (msg, tag)
-}
-
-/// [`exhaust_message_with_transport_cut`] 的降级感知版本（issue #217）。
-///
-/// 轮换耗尽是「上游偷换模型」主导时，报「套餐不覆盖该模型」，而不是默认的
-/// 「no healthy account available」（后者会把人引去排查账号）。
-pub(crate) fn exhaust_message_with_downgrade(
-    pool: &str,
-    empty_hits: usize,
-    rotated: usize,
-    healthy_total: usize,
-    hard: usize,
-    cut_hits: usize,
-    downgrade_hits: usize,
-) -> (String, &'static str) {
-    if cut_hits > 0 && rotated > 0 && cut_hits >= rotated {
-        return (
-            format!(
-                "transport cut suspected: {cut_hits} transport cut(s) across {rotated} rotated accounts (upstream connection closed mid-response, account/model agnostic — retry later or check local network/proxy; pool={pool} healthy={healthy_total})"
-            ),
-            "TRANSPORT_CUT",
-        );
-    }
-    let (mut msg, tag) =
-        exhaust_message_without_cut(pool, empty_hits, rotated, healthy_total, hard, downgrade_hits);
-    if cut_hits > 0 && rotated > 0 {
-        msg.push_str(&format!("; {cut_hits} transport cut(s) also occurred"));
     }
     (msg, tag)
 }
@@ -571,21 +587,7 @@ fn exhaust_message_without_cut(
     rotated: usize,
     healthy_total: usize,
     hard: usize,
-    downgrade_hits: usize,
 ) -> (String, &'static str) {
-    // 上游偷换模型（issue #217）：所有轮换账号都在换模型 ⇒ 这是**套餐/模型级限制**，
-    // 与账号健康无关。不特判的话会落默认 "no healthy account available"，
-    // 把人引去排查账号（本次实测就是这样：账号 Available、积分充足，却报无健康账号）
-    if downgrade_hits > 0 && rotated > 0 && downgrade_hits >= rotated {
-        return (
-            format!(
-                "upstream model substitution: {downgrade_hits} account(s) served a different model than requested \
-                 ({pool} plan does not cover this model — account/model agnostic, switching accounts won't help); \
-                 pick another model or upgrade the plan (pool={pool} healthy={healthy_total})"
-            ),
-            "UPSTREAM_MODEL_DOWNGRADE",
-        );
-    }
     if rotated >= 2 && empty_hits * 2 > rotated {
         (
             format!(
@@ -645,6 +647,7 @@ pub(crate) fn no_healthy_detail_with_model(
         TargetPool::Buddy => &state.wb_pool,
         TargetPool::BuddyAi => &state.buddy_ai_pool,
         TargetPool::Qoder => &state.qoder_pool,
+        TargetPool::CodeArts => &state.codearts_pool,
         // custom 池无账号列表，无 healthier 账号枚举——直接按错误矩阵基准文案返回
         // （v3：组内全熔断 → NoHealthy(Custom) 走此处；前缀锁池即 503 单池语义）
         TargetPool::Custom => return "no healthy account available".to_string(),
@@ -664,6 +667,23 @@ pub(crate) fn no_healthy_detail_with_model(
     } else {
         String::new()
     };
+    // buddy-ai 11140 事故实证：池内账号被上游风控限制禁用（Forbidden）时，客户端
+    // 只见 "no healthy account"，无从分辨「登录失效（可重登自愈）」与「上游风控
+    // 限制（重登无效，重试只会放大风控）」——按 diagnose 真实禁用类别显式分流。
+    // 注意：此处依赖 pool::diagnose 的 disabled(Forbidden) reason 口径（两处同源，
+    // diagnose 由 note_error_until 写入 kind.as_str()）
+    let restricted_cnt = pool_ref
+        .diagnose()
+        .iter()
+        .filter(|d| d.reason == "disabled(Forbidden)")
+        .count();
+    let restricted_note = if restricted_cnt > 0 {
+        format!(
+            " upstream_restricted={restricted_cnt} (account restricted by upstream risk control; re-login won't help — wait for the restriction to lift or appeal, avoid retry storms)"
+        )
+    } else {
+        String::new()
+    };
     // issue #186：池空归因——healthy=0 且池内 0 账号时明示「账号未入池/被标签
     // 过滤」，与「池内有账号但全冷却/积分耗尽」（hard_note 已覆盖）区分，
     // 直接给出修复入口
@@ -673,6 +693,7 @@ pub(crate) fn no_healthy_detail_with_model(
             TargetPool::Buddy => " hint=Buddy 池内 0 账号：请在「资源池管理」的 WB 上游池设置中勾选账号入池",
             TargetPool::BuddyAi => " hint=Buddy 国际池内 0 账号：请在「资源池管理」的国际版池设置中勾选账号入池",
             TargetPool::Qoder => " hint=Qoder 池内 0 账号：请检查 Qoder 池的分组/标签筛选与账号入池设置",
+            TargetPool::CodeArts => " hint=CodeArts 池内 0 账号：请在「CodeArts 账号管理」录入 AK/SK 凭证并开启上游开关",
             // Custom 池在上方 pool_ref 匹配处已 early-return，此分支不可达；
             // 保留以满足穷尽匹配，防后续重构移动 early-return 时漏配文案
             TargetPool::Custom => "",
@@ -680,15 +701,19 @@ pub(crate) fn no_healthy_detail_with_model(
     } else {
         ""
     };
-    // issue #159：模型上下文可用时归因「前置候选池因模型级冷却被整体跳过」
+    // issue #159：模型上下文可用时归因「前置候选池因模型级冷却被整体跳过」。
+    // 排序注意：此读（冷却表内存读）必须发生在下方 Key 快照 SQLite 读**之前**——
+    // no_healthy_detail 上游是渐进退避冷却（秒级窗口），db() 注册表锁内可能
+    // 撞上并行新建库的慢 Store::open，SQLite 读先做会把内存读挤出冷却窗口
+    // （t39b 并行失败实证：note→read 被拖到 15.7s）
     let skip_note = model
         .map(|m| skipped_pool_note(state, pool, m))
         .unwrap_or_default();
     // issue #237：保留积分整池排除归因——账号级状态健康但剩余积分 ≤
     // 「账号保持剩余积分」阈值（或零积分/积分过期）被调度预检整体排除时，
     // healthy=0 的表象会误导用户去查冷却/禁用/Key 约束；显式给出排障入口。
-    // 白名单感知：与调度预检 key_allowed_for 同口径（绑定池或混合白名单 Key
-    // 才生效），否则白名单受限场景下计数含白名单外账号而虚大
+    // 白名单感知（审查 Low）：与调度预检 key_allowed_for 同口径（绑定池或
+    // 混合白名单 Key 才生效），否则白名单受限场景下计数含白名单外账号而虚大
     let snapshot = super::api_keys::key_snapshot_for(&state.data_dir, key_str);
     let key_allowed = snapshot.as_ref().and_then(|(_, rk)| {
         if rk.bind_pool().is_none() && !rk.is_mixed_whitelist() {
@@ -705,7 +730,7 @@ pub(crate) fn no_healthy_detail_with_model(
         String::new()
     };
     let base = format!(
-        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{empty_pool_note}{reserve_note}{skip_note}",
+        "no healthy account available (pool={} healthy={healthy_total}){hard_note}{restricted_note}{reserve_note}{empty_pool_note}{skip_note}",
         pool.as_str(),
     );
     // 单锁快照：一次取（展示名, 约束），替代 constraints_for + key_name_for 双加锁；
@@ -864,7 +889,20 @@ fn cooldown_key_candidates(state: &ApiSharedState, model: &str) -> Vec<String> {
     let mut keys = vec![model.to_string()];
     let cfg = wb_model_route::load_config(&state.data_dir);
     let catalog = wb_catalog::load(&state.data_dir);
-    let routed = wb_model_route::resolve(&cfg, &catalog, model).model;
+    // PR #234 口径对齐：dispatch 实际路由已含 ⓪ Intl 直连层（buddy-ai 开启时
+    // 真实模型原样透传、不再被系列通配改写），本诊断归一必须同口径，否则直连
+    // 模型会被算出旧映射键、503 归因误把无关池的冷却算进来
+    let intl_catalog = wb_catalog::buddy_ai_load(&state.data_dir);
+    let intl_on = state
+        .buddy_ai_enabled
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let routed = wb_model_route::resolve_with_intl(
+        &cfg,
+        &catalog,
+        if intl_on { Some(&intl_catalog) } else { None },
+        model,
+    )
+    .model;
     if !routed.is_empty() && !keys.contains(&routed) {
         keys.push(routed);
     }
@@ -997,7 +1035,9 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
     // buddy-ai 独立池（§3.4 隔离清单）：healthz 四池化——仅部署 Intl 账号时探活同样正常
     let buddy_ai_enabled = state.buddy_ai_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let buddy_ai_ok = buddy_ai_enabled && state.buddy_ai_pool.has_selectable();
-    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok {
+    let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let codearts_ok = codearts_enabled && state.codearts_pool.has_selectable();
+    if solo_ok || wb_ok || qoder_ok || buddy_ai_ok || codearts_ok {
         (
             StatusCode::OK,
             axum::Json(json!({
@@ -1006,6 +1046,7 @@ pub async fn healthz(State(state): State<Arc<ApiSharedState>>) -> Response {
                 "wb_available": wb_ok,
                 "qoder_available": qoder_ok,
                 "buddy_ai_available": buddy_ai_ok,
+                "codearts_available": codearts_ok,
             })),
         )
             .into_response()
@@ -1189,27 +1230,6 @@ pub async fn status(State(state): State<Arc<ApiSharedState>>) -> impl IntoRespon
     }))
 }
 
-/// 对外 /v1/models 条目可见性（issue #145）：
-/// ① WB 准入口径——wb_enabled=false 时仅 WB 系源（buddy / buddy-ai）的条目不发布，
-///    多源模型保留（仍可由 Trae 源服务 §3.4；buddy-ai 开启时 CN 目录模型经 buddy-ai
-///    池仍可路由，不得在准入目录层被滤掉——与 dispatch available 门控同口径）。
-///    判定将 s.disabled 视同源不存在，防「WB 关 + 仅剩 Trae 源被 L1 禁用」组合
-///    产生幽灵条目（目录列出但任何请求都 400 wb_upstream_disabled）；
-/// ② issue #145：全部源被 L1 显式禁用的条目不对外发布（管理端 api_unified_models
-///    不受此限，仍可见以便重新启用）
-fn models_entry_visible(
-    m: &unified_catalog::UnifiedModel,
-    wb_enabled: bool,
-    buddy_ai_enabled: bool,
-) -> bool {
-    (wb_enabled
-        || buddy_ai_enabled
-        || !m.sources
-            .iter()
-            .all(|s| s.pool == "buddy" || s.pool == "buddy-ai" || s.disabled))
-        && !m.sources.iter().all(|s| s.disabled)
-}
-
 /// /v1/models 对外 id 拼倍率后缀（`·x0.69` / `·free`）——Minis 选择器靠 id 后缀
 /// 显示倍率（不读 rate 字段），与 Cloudflare 主线 worker 同口径。rate 缺失/NaN
 /// 不拼后缀；0 拼 `·free`。调用入口 dispatch/白名单均会剥回裸名，不影响路由。
@@ -1226,58 +1246,63 @@ fn model_id_with_rate(id: &str, rate: Option<f64>) -> String {
     }
 }
 
-/// 对客户端声明的上下文窗口上限（**保守口径**，issue #T4.5）。
-///
-/// ## 为什么不直接报满值 1M
-///
-/// 上游硬限是 **1,048,576** token，但客户端用的是**自己的** tokenizer 估算
-/// prompt —— 实测普遍偏低 10~15%。两边一叠加，「客户端认为还差 5 万才满」时
-/// 上游已经回 `11115 prompt is too long`。
-///
-/// 更隐蔽的是第三方切换器：不少工具拿这个值按 **×90%** 生成
-/// `auto_compact_token_limit`。按 1M 算出 900k，等它真到 900k 时真实 prompt
-/// 已越界 ⇒ 压缩请求本身也带这份超长 prompt ⇒ 同样 400 ⇒ **死锁**（压不下去也
-/// 发不出去）。参考实现 2026-11-09 实证：`1048723 tokens > 1048576 maximum`，
-/// **只超 147 token**。
-///
-/// 因此对客户端统一声明 **900k**，把 14% 余量留给估算误差。真实上限仍在
-/// 管理面（`api_unified_models` 命令返回原始值），那里不需要客户端做阈值决策。
+/// 把客户端声明的窗口收窄到安全档（**只降不升**），与适配版同口径（900k），
+/// 给客户端 tokenizer 估算误差 + 第三方 ×90% auto_compact 留余量。
 pub const CLIENT_SAFE_CONTEXT_WINDOW: u64 = 900_000;
-
-/// 把目录里的窗口收窄到客户端安全档（**只降不升**）。
-/// 小于等于安全档的模型（192K / 200K / 256K 等）原样返回：压它们没有收益，
-/// 反而会让用户误以为上游缩水了。
 pub fn client_safe_window(window: u64) -> u64 {
     window.min(CLIENT_SAFE_CONTEXT_WINDOW)
 }
 
-/// 目录条目**实际会命中的池**（effective pool）—— 倍率 / 上下文 / Max Mode 三处
-/// 判定的唯一来源。
-///
-/// ## 为什么必须统一
-///
-/// 一行目录条目可能由多个池共同服务（`sources`），而「实际命中哪个池」直接决定：
-/// 按谁的倍率计费、能拿多大上下文窗口、`is_max_mode` 会不会注入。此前这三处
-/// 各写一套判定，同一个模型在同一个 key 下能同时出现「倍率按 trae 算、窗口按
-/// buddy 算、max_mode 说支持但走 buddy 永远不注入」的自相矛盾。
-///
-/// ## 判定顺序（与 dispatch 候选序对齐）
-///
-/// ① **key 的 `bind_pool`**：绑定锁死了调度，目录必须与之同口径。`bind_pool=buddy`
-///    时 `buddy-ai` 视为同族（与别名条目的池过滤、`bind_pool_order` 同口径）。
-/// ② 否则按 [`dispatch::POOL_FIXED_ORDER`] 首个**可路由**源 —— 与 dispatch 默认
-///    候选序一致（Buddy 优先）。
-///
-/// ★ `bind` 只在「该模型确实有这个源且未禁用」时才算数：绑 buddy 的 key 请求一个
-/// 纯 trae 模型时实际会走 trae（绑池不产生该模型的能力），目录必须承认这一点，
-/// 否则会出现「按 buddy 口径声明 200K，实际走 trae 给了 900K」的浪费。
+/// Trae 侧**实际生效窗口**（dev，或开了长上下文时的 max），按 canonical 建表。
+/// 数据缺失的条目不入表，由调用方保留原声明。
+pub fn trae_effective_window_map(data_dir: &std::path::Path) -> std::collections::HashMap<String, u64> {
+    let wants = super::context_window::trae_list(data_dir);
+    let mut map = std::collections::HashMap::new();
+    for m in super::models_sync::load_models(data_dir) {
+        let canonical = unified_catalog::canonical_id(&m.id);
+        let Some(dev) = m.context_length else { continue };
+        if canonical.is_empty() {
+            continue;
+        }
+        let supported = m.context_length_max.map_or(false, |max| max > dev);
+        let window = if supported && wants.contains(&canonical) {
+            m.context_length_max.unwrap_or(dev)
+        } else {
+            dev
+        };
+        map.entry(canonical)
+            .and_modify(|v: &mut u64| *v = (*v).max(window))
+            .or_insert(window);
+    }
+    map
+}
+
+/// Trae Max Mode 支持表（`max > dev` 的官方目录条目）；离线条目由调用方用
+/// `efforts::trae_max_mode_supported` 静态表兜底（官方 1.7.3 无 `_static_fallback`）。
+pub fn trae_max_mode_map(data_dir: &std::path::Path) -> std::collections::HashMap<String, bool> {
+    let mut map = std::collections::HashMap::new();
+    for m in super::models_sync::load_models(data_dir) {
+        let canonical = unified_catalog::canonical_id(&m.id);
+        if canonical.is_empty() {
+            continue;
+        }
+        let Some(dev) = m.context_length else { continue };
+        let supported = m.context_length_max.map_or(false, |max| max > dev);
+        map.entry(canonical)
+            .and_modify(|v| *v = *v || supported)
+            .or_insert(supported);
+    }
+    map
+}
+
+/// 目录条目**实际会命中的池**（effective pool）——倍率 / 上下文 / Max Mode
+/// 判定的唯一来源。① key 的 bind_pool（同族 buddy ↔ buddy-ai）；② 否则
+/// POOL_FIXED_ORDER 首个可用源。bind 只在该模型确有该池可用源时生效。
+/// `UnifiedSource::pool` 为 `&'static str`，故返回值可标 'static。
 fn effective_pool_of(
     m: &unified_catalog::UnifiedModel,
     key_bind: Option<&str>,
 ) -> Option<&'static str> {
-    // `UnifiedSource::pool` 是 `&'static str`（池名是编译期常量），
-    // 因此返回值可以标 'static —— 否则闭包里会被推断成借 `m` 的生命期，
-    // 与闭包参数的生命期冲突（实测 CI 报 lifetime may not live long enough）
     let find_usable = |pool: &str| -> Option<&'static str> {
         m.sources
             .iter()
@@ -1299,6 +1324,27 @@ fn effective_pool_of(
         .find_map(|p| find_usable(p.as_str()))
 }
 
+/// 对外 /v1/models 条目可见性（issue #145）：
+/// ① WB 准入口径——wb_enabled=false 时仅 WB 系源（buddy / buddy-ai）的条目不发布，
+///    多源模型保留（仍可由 Trae 源服务 §3.4；buddy-ai 开启时 CN 目录模型经 buddy-ai
+///    池仍可路由，不得在准入目录层被滤掉——与 dispatch available 门控同口径）。
+///    判定将 s.disabled 视同源不存在，防「WB 关 + 仅剩 Trae 源被 L1 禁用」组合
+///    产生幽灵条目（目录列出但任何请求都 400 wb_upstream_disabled）；
+/// ② issue #145：全部源被 L1 显式禁用的条目不对外发布（管理端 api_unified_models
+///    不受此限，仍可见以便重新启用）
+fn models_entry_visible(
+    m: &unified_catalog::UnifiedModel,
+    wb_enabled: bool,
+    buddy_ai_enabled: bool,
+) -> bool {
+    (wb_enabled
+        || buddy_ai_enabled
+        || !m.sources
+            .iter()
+            .all(|s| s.pool == "buddy" || s.pool == "buddy-ai" || s.disabled))
+        && !m.sources.iter().all(|s| s.disabled)
+}
+
 pub async fn models(
     State(state): State<Arc<ApiSharedState>>,
     Extension(key_id): Extension<KeyId>,
@@ -1315,6 +1361,9 @@ pub async fn models(
     // Qoder 源旗标（p3-3）：条目始终入表（开关关闭时徽章置灰）
     let qoder_enabled = state.qoder_enabled.load(std::sync::atomic::Ordering::Relaxed);
     let qoder_ok = state.qoder_pool.has_selectable();
+    // CodeArts 源旗标（阶段2）：条目入表（开关关闭时徽章置灰）
+    let codearts_enabled = state.codearts_enabled.load(std::sync::atomic::Ordering::Relaxed);
+    let codearts_ok = state.codearts_pool.has_selectable();
     // buddy-ai 源旗标（阶段 2 审查修复）：Intl 静态目录入统一目录（Intl 专属 id
     // 可被发现/加入白名单），徽章 = 开关 && 池健康
     let buddy_ai_enabled = state
@@ -1340,15 +1389,16 @@ pub async fn models(
         .await
         .unwrap_or(None)
     };
-    // source_labels：别名条目跟随同样的池过滤
+    // issue #90 修复③a：来源标识开关（dispatch_policy.model_source_labels）——
+    // 开启后为多源同名模型附带池前缀别名条目（trae/xxx / buddy/xxx / buddy-ai/xxx
+    // / qoder/xxx），客户端（如 CC Switch）可在同名模型间区分来源池（各池倍率与效果不同）
     let source_labels = dispatch::load_policy(&data_dir).model_source_labels;
     let key_bind_for_alias = key_bind.clone();
     let key_bind_for_ctx = key_bind.clone();
     let (list, trae_ctx_map, trae_max_map) = tokio::task::spawn_blocking(move || {
-        // Trae 侧实际生效窗口 + Max Mode 支持表（issue #T4.3/T4.4）：
-        // 一次建表，逐模型查询退化为 HashMap 命中
-        let trae_ctx_map = super::models_sync::trae_effective_window_map(&data_dir);
-        let trae_max_map = super::models_sync::trae_max_mode_map(&data_dir);
+        // Trae 侧实际生效窗口 + Max Mode 支持表：一次建表，逐模型查询退化为 HashMap 命中
+        let trae_ctx_map = trae_effective_window_map(&data_dir);
+        let trae_max_map = trae_max_mode_map(&data_dir);
         let list = if let Some(ref bind) = key_bind {
             let all = unified_catalog::unified_models_ex(
                 &data_dir,
@@ -1358,11 +1408,12 @@ pub async fn models(
                 Some((qoder_enabled, qoder_ok)),
                 Some((buddy_ai_enabled, buddy_ai_ok)),
                 qoder_flash_free,
+                Some((codearts_enabled, codearts_ok)),
             );
             // 按 key 绑定池 → 只显示该池的【官方目录】模型：
-            //   buddy  → wb_catalog::load() 的 15 个官方 ID
+            //   buddy  → wb_catalog::load() 的官方 ID
             //   trae   → models_sync::load_models() 的 Trae 官方 ID
-            //   其余池（buddy-ai/qoder/custom）→ 按 sources 池归属过滤
+            //   其余池（buddy-ai/qoder/custom/codearts）→ 按 sources 池归属过滤
             let official_ids: Option<std::collections::HashSet<String>> = match bind.as_str() {
                 "buddy" => Some(
                     super::wb_catalog::load(&data_dir)
@@ -1383,13 +1434,14 @@ pub async fn models(
                     if let Some(ref ids) = official_ids {
                         ids.contains(&m.id.to_lowercase())
                     } else {
-                        m.sources.iter().any(|s| {
-                            !s.disabled && (s.pool == *bind)
-                        })
+                        m.sources
+                            .iter()
+                            .any(|s| !s.disabled && s.pool == *bind)
                     }
                 })
                 .collect()
         } else {
+            // issue #26：对外目录经全局白名单过滤（管理端 api_unified_models 不过滤）
             unified_catalog::unified_models_whitelisted_ex(
                 &data_dir,
                 wb_enabled,
@@ -1398,6 +1450,7 @@ pub async fn models(
                 Some((qoder_enabled, qoder_ok)),
                 Some((buddy_ai_enabled, buddy_ai_ok)),
                 qoder_flash_free,
+                Some((codearts_enabled, codearts_ok)),
             )
         };
         (list, trae_ctx_map, trae_max_map)
@@ -1412,11 +1465,8 @@ pub async fn models(
     let entry_visible =
         |m: &unified_catalog::UnifiedModel| models_entry_visible(m, wb_enabled, buddy_ai_enabled);
     // 绑定池 key：目录 rate 取「key 实际会命中的那个池」的倍率，而非全局
-    // POOL_FIXED_ORDER 命中侧（默认 Buddy 优先）。绑定 key 的调度被
-    // bind_pool_order 锁在该池，展示别的池倍率会让客户端按错误价格比价
-    //（trae 绑定的 key：deepseek-v4.1-flash 实扣 0.06，却显示 buddy 的 0.11）。
-    // 该池未声明 rate → 回退原 m.rate，保持既有行为。
-    // 注：key_bind 已 move 进上面的 spawn_blocking，这里用 clone 出的副本
+    // POOL_FIXED_ORDER 命中侧（默认 Buddy 优先）。该池未声明 rate → 回退 m.rate。
+    // key_bind 已 move 进上面的 spawn_blocking，这里用 clone 出的副本。
     let rate_of = |m: &unified_catalog::UnifiedModel| -> Option<f64> {
         match key_bind_for_alias.as_ref() {
             Some(bind) => m
@@ -1428,36 +1478,11 @@ pub async fn models(
             None => m.rate,
         }
     };
-    // ==================== 有效池（effective pool）判定 ====================
-    //
-    // 目录里一行模型可能由多个池共同服务（`sources`），而**实际会命中哪个池**
-    // 决定了三件事：倍率、上下文窗口、Max Mode 是否注入。此前这三处各写一套
-    // 判定，导致口径不一致（rate 跟随 key 绑定池，context 跟随全局候选序，
-    // max_mode 干脆不看池）——同一个模型在同一个 key 下出现「倍率按 trae 算、
-    // 窗口按 buddy 算、max_mode 说支持但走 buddy 永远不注入」的自相矛盾。
-    //
-    // 统一为单一判定，优先级与 dispatch 对齐：
-    //   ① key 绑定的池（bind_pool 锁死了调度，目录必须与之同口径）；
-    //   ② 否则按 POOL_FIXED_ORDER 首个可路由源（dispatch 默认候选序）。
-    //
-    // `bind` 只在**该模型确实有这个源且可用**时才算数：绑 buddy 的 key 请求
-    // 一个纯 trae 模型时，实际会走 trae（绑池不产生该模型的能力），目录必须
-    // 跟着承认这一点，否则就会出现「按 buddy 口径声明 200K，实际走 trae 给了
-    // 900K」的浪费（kimi-k3 就是这么被压低到 200K 的）。
-    // 有效池判定见 [`effective_pool_of`]（倍率 / 上下文 / Max Mode 的唯一来源）
+    // 有效池判定见 effective_pool_of（倍率 / 上下文 / Max Mode 的唯一来源）
     let effective_pool_for =
         |m: &unified_catalog::UnifiedModel| effective_pool_of(m, key_bind_for_ctx.as_deref());
-    // 上下文声明（issue #T4.4 / T4.6）：**必须与请求实际能拿到的窗口一致**。
-    //
-    // 历史 bug 1：统一目录的 context_length 取「调度命中侧」值，未绑定 key 的命中侧
-    // 默认 Buddy 优先 ⇒ `deepseek-v4.1-flash` 声明 Buddy 侧的 1M；但绑 trae 的
-    // key 实际走 `__dev` 通道 200K ⇒ 客户端按 1M 规划、被上游 `11115` 拒。
-    // 历史 bug 2（本次修）：只处理了 `bind == trae`，未绑定 key 与「绑 buddy 但
-    // 该模型只有 trae 源」两种情况仍取错值（kimi-k3 已开 Max Mode，实得 900K，
-    // 却对未绑定 key 声明 200K）。
-    //
-    // 修法：有效池是 trae 时用 Trae **实际生效窗口**（dev，或已开 Max Mode 时的
-    // max）；其余池沿用目录声明（那是该池自己的诚实口径）。
+    // 上下文声明：有效池是 trae 时用 Trae 实际生效窗口，其余池沿用目录声明；
+    // 统一只降不升到 900k 安全档（客户端 tokenizer 估算误差 + ×90% 余量）。
     let ctx_of = |m: &unified_catalog::UnifiedModel| -> Option<u64> {
         let canonical = unified_catalog::canonical_id(&m.id);
         let raw = match effective_pool_for(m) {
@@ -1466,12 +1491,7 @@ pub async fn models(
         };
         raw.map(client_safe_window)
     };
-    // Max Mode 能力（issue #T4.6）：只有**有效池是 trae** 时才可能生效。
-    //
-    // `dispatch::max_mode_for` 的判定是「仅 Trae 池注入 is_max_mode，Buddy/Qoder/
-    // Custom 一律 false」。目录层此前直接报「官方支持表」，不看实际池 ⇒ 绑 buddy
-    // 的 key 上 glm-5.3 显示 max_mode=true，但该 key 永远走 buddy，`is_max_mode`
-    // 永不注入 ⇒ 声明 900K、实际 200K。这里按有效池收口，与注入决策同源。
+    // Max Mode 只有有效池是 trae 时才可能注入；目录缺条目时用静态表兜底。
     let max_mode_of = |m: &unified_catalog::UnifiedModel| -> bool {
         match effective_pool_for(m) {
             Some("trae") => {
@@ -1479,7 +1499,7 @@ pub async fn models(
                 trae_max_map
                     .get(&canonical)
                     .copied()
-                    .unwrap_or_else(|| efforts::trae_max_mode_static_fallback(&canonical))
+                    .unwrap_or_else(|| efforts::trae_max_mode_supported(&canonical))
             }
             _ => false,
         }
@@ -1499,7 +1519,6 @@ pub async fn models(
                 "display": m.display,
                 // 干净展示名（不含倍率）：Minis 选择器第二行优先读 name/display_name，
                 // 有此字段就不会回退到带倍率后缀的 id，避免两行重复倍率。
-                // display 来自官方动态目录 label，倍率仍由 id 后缀动态携带（同源 rate）。
                 "name": m.display,
                 "display_name": m.display,
                 "rate": rate,
@@ -1507,11 +1526,9 @@ pub async fn models(
                 "max_tokens": m.max_tokens,
                 "supports_image": m.supports_image,
                 "supported_efforts": m.efforts,
-                // Max Mode 是否**真的会生效**（issue #T4.6：按有效池收口，
-                // 不再只报「官方支持表」——Buddy/Qoder/Custom 池不注入 is_max_mode）
+                // Max Mode 是否**真的会生效**（按有效池收口，非 trae 池不注入）
                 "max_mode": max_mode,
-                // 来源池集合：[{pool: "trae"|"buddy", rate, enabled}]（徽章/降级判定
-                // 由客户端按元数据自决，勿硬编码 §3.4）
+                // 来源池集合：[{pool: "trae"|"buddy", rate, enabled}]
                 "sources": m.sources,
                 "manual": m.manual,
             })
@@ -1526,6 +1543,7 @@ pub async fn models(
         // 被禁单源不发布前缀别名（trae/xxx 指向不可路由源无意义）
         for m in list.iter().filter(|m| entry_visible(m) && m.sources.len() >= 2) {
             // v3：custom 入别名列表（custom/xxx 前缀锁池直达与其他池同语义）
+            // 绑定池 key：别名按同一 bind_pool 过滤（buddy ↔ buddy-ai 同族）
             for s in m.sources.iter().filter(|s| {
                 !s.disabled
                     && key_bind_for_alias
@@ -1533,11 +1551,8 @@ pub async fn models(
                         .map(|b| s.pool == *b || (b == "buddy" && s.pool == "buddy-ai"))
                         .unwrap_or(true)
             }) {
-                // 别名锁定单池（`trae/xxx`）⇒ 上下文与 max_mode 必须按**该池**口径：
-                // trae 用实际生效窗口，其余池沿用目录声明；非 trae 池不可能注入
-                // is_max_mode，故 max_mode 恒 false（与 dispatch::max_mode_for 同源）。
-                // ★ 回落不能用 `m.max_mode`：那是**按有效池收口后**的值（issue #T4.6），
-                //   拿它兜底会让 `trae/xxx` 在目录缺条目时被 buddy 侧的值污染
+                // 别名锁定单池（trae/xxx）⇒ 上下文与 max_mode 按该池口径；
+                // 回落不能用 m.max_mode（那是按有效池收口后的值）。
                 let alias_canonical = unified_catalog::canonical_id(&m.id);
                 let alias_ctx = match s.pool {
                     "trae" => trae_ctx_map.get(&alias_canonical).copied().or(m.context_length),
@@ -1546,7 +1561,7 @@ pub async fn models(
                 .map(client_safe_window);
                 let alias_max_mode = s.pool == "trae"
                     && trae_max_map.get(&alias_canonical).copied().unwrap_or_else(|| {
-                        efforts::trae_max_mode_static_fallback(&alias_canonical)
+                        efforts::trae_max_mode_supported(&alias_canonical)
                     });
                 data.push(json!({
                     "id": model_id_with_rate(&format!("{}/{}", s.pool, m.id), s.rate),
@@ -1573,6 +1588,21 @@ pub async fn models(
         }
     }
     Json(json!({ "object": "list", "data": data }))
+}
+
+/// issue #239 模型锁 header 解析：`X-Aiwork-Model-Lock: 1|true`（大小写不敏感）→ true。
+/// 请求级逃生口：锁定后跳过后台任务降级/长上下文降档，指定模型刚性透传。
+/// body 字段 `aiwork_model_lock` 按端点原始请求体另行解析（resolve_target 内读
+/// peek；responses_api 调用点读 peek）——中间层会剥未知字段的客户端用 header 最稳妥。
+fn header_model_lock(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get("x-aiwork-model-lock")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
 }
 
 pub async fn chat_completions(
@@ -1634,7 +1664,7 @@ pub async fn chat_completions(
     // 错误矩阵，替代原 resolve_wb_target 单向判定；默认策略下行为与改造前一致（§9.1）。
     // inflight guard 随执行路径持有至请求结束（流式含整个后台任务）
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::OpenAi, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -1665,6 +1695,13 @@ pub async fn chat_completions(
                 }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
             }
+            TargetPool::CodeArts => {
+                // CodeArts 上游（阶段2）：AK/SK 签名推理，OpenAI 兼容 SSE
+                if stream {
+                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                }
+                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard).await;
+            }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Trae 池 effort 通道（默认思考两池对齐）——
                 // 显式 reasoning_effort / 路由级提示 / 默认思考 → wire 档位注入
@@ -1677,6 +1714,11 @@ pub async fn chat_completions(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
+                // issue #241 伪流式分流：开关开时走 Trae 聚合内核合成 SSE
+                //（流内 4054/断流/空完成全部可无损换号重试）
+                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
+                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain);
+                }
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAi, key_str, guard, r.fallback_chain)
                 } else {
@@ -1707,6 +1749,7 @@ pub async fn chat_completions(
 pub async fn responses_api(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -1763,7 +1806,15 @@ pub async fn responses_api(
     let guard = state.inflight_guard();
 
     // T5.2/F-61 四段路由解析（Responses 仅支持 WB 上游模型）
-    let (resolved_model, route_hint) = match resolve_wb_target(&state, &model, &chat_body) {
+    // issue #239 模型锁：header `X-Aiwork-Model-Lock: 1` 或 Responses 原始 body
+    // 顶层字段 `aiwork_model_lock: true`（chat_body 投影会丢未知字段，锁判定
+    // 必须读 peek 原始体），跳过后台任务降级/长上下文降档
+    let model_lock = header_model_lock(&headers)
+        || peek
+            .get("aiwork_model_lock")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let (resolved_model, route_hint) = match resolve_wb_target(&state, &model, &chat_body, model_lock) {
         Some(t) => t,
         None => {
             return openai_error(
@@ -1944,6 +1995,7 @@ fn anthropic_model_fallback(state: &ApiSharedState, model: &str) -> Option<Strin
 pub async fn messages(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -2021,7 +2073,7 @@ pub async fn messages(
     // 统一调度分流点（§4.1）：resolve_target 决定资源池/回退/错误矩阵；
     // guard 随执行路径持有至请求结束（流式含整个后台任务）
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &peek, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::Anthropic, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -2050,6 +2102,12 @@ pub async fn messages(
                 }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
             }
+            TargetPool::CodeArts => {
+                if stream {
+                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                }
+                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard).await;
+            }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：Anthropic thinking 参数视为显式请求
                 //（enabled → high 档；disabled → 空串短路默认思考与路由提示）
@@ -2072,6 +2130,10 @@ pub async fn messages(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
+                // issue #241 伪流式分流（口径同 /v1/chat/completions Trae 分支）
+                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
+                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain);
+                }
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::Anthropic, key_str, guard, r.fallback_chain)
                 } else {
@@ -2099,6 +2161,7 @@ pub async fn messages(
 pub async fn completions(
     State(state): State<Arc<ApiSharedState>>,
     key_id: Option<Extension<KeyId>>,
+    headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
     if body.len() > max_body_bytes() {
@@ -2181,7 +2244,7 @@ pub async fn completions(
 
     // 统一调度分流点（§4.1）；guard 随执行路径持有至请求结束
     let guard = state.inflight_guard();
-    match dispatch::resolve_target(&state, &model, &internal, Some(&key_str)) {
+    match dispatch::resolve_target(&state, &model, &internal, Some(&key_str), header_model_lock(&headers)) {
         Err(e) => dispatch_error_response(
             &state, e, Protocol::OpenAiText, &model, stream, &key_str,
             start_ts.elapsed().as_millis() as u64,
@@ -2209,6 +2272,12 @@ pub async fn completions(
                 }
                 return super::qoder_route::qoder_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
             }
+            TargetPool::CodeArts => {
+                if stream {
+                    return super::codearts_route::codearts_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, std::collections::HashSet::new(), r.fallback_chain);
+                }
+                return super::codearts_route::codearts_aggregate_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard).await;
+            }
             TargetPool::Trae => {
                 // issue #31 T3.2/T3.3：text completions 无 effort 字段 → 仅默认思考生效
                 let wire = trae_effort_wire(&state, r.effort_hint, None, &r.model);
@@ -2216,6 +2285,10 @@ pub async fn completions(
                 let body_vec = inject_trae_outbound(
                     &state.data_dir, body_vec, wire, r.max_mode_hint, ctx_max, &model, &r.model,
                 );
+                // issue #241 伪流式分流（口径同 /v1/chat/completions Trae 分支）
+                if stream && state.trae_pseudo_stream.load(std::sync::atomic::Ordering::Relaxed) {
+                    return trae_pseudo_stream_chat(state_clone, body_vec, r.model, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain);
+                }
                 if stream {
                     stream_chat(state_clone, body_vec, r.model, stream, start_ts, Protocol::OpenAiText, key_str, guard, r.fallback_chain)
                 } else {
@@ -2465,7 +2538,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         let sticky_key = SessionKey::from_slice(&body_vec);
         // 空指纹（无 messages / 无 conversation_id）不可粘
         let sticky_usable = !sticky_key.cache_key().ends_with(':');
-        let sticky0: Option<String> = if sticky_usable {
+        let sticky0: Option<(String, bool)> = if sticky_usable {
             state
                 .trae_sticky
                 .resolve(&sticky_key, now_ts() as i64)
@@ -2473,7 +2546,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                     if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                         return None;
                     }
-                    state.pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+                    state
+                        .pool
+                        .pick_by_uid(&b.uid, false)
+                        .map(|_| (b.uid, b.explicit))
                 })
         } else {
             None
@@ -2481,10 +2557,10 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
         // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（Trae 上游无
         // 会话 id 复用语义，仅落库留档满足非空校验）
         let sticky_conv = sticky_key.cache_key();
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
+        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false)
+                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -2663,11 +2739,15 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             ..
                         } = win;
                         tool_alias = win_tool_alias;
+                        // issue #251：metadata session_id 行级嗅探旁路——不改 sse
+                        // 解析管线，共享句柄在转换完成后取值供回查触发判据使用
+                        let (sniffed_lines, session_sniff) =
+                            super::trae_reconcile::SniffingLines::new(win_lines);
                         // 首行打点包装：首次成功读到上游行即记录 ttfb（0 哨兵防重复
                         // 覆盖；叠加首字超时包装，语义为「请求发起 → 首行到达」）
                         let lines = {
                             let ttfb_flag = ttfb_us.clone();
-                            win_lines.map(move |l| {
+                            sniffed_lines.map(move |l| {
                                 let _ = ttfb_flag.compare_exchange(
                                     0,
                                     ttfb_start.elapsed().as_micros() as u64,
@@ -2686,7 +2766,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                         let (error_info, sent_any, up_usage) = match proto {
                             Protocol::OpenAi => {
                                 let (e, s, u) =
-                                    sse::stream_convert_lines(lines, tx.clone(), &chat_id, &model, tool_alias.as_ref());
+                                    sse::stream_convert_lines(lines, tx.clone(), &chat_id, tool_alias.as_ref());
                                 (e, s, u)
                             }
                             Protocol::OpenAiText => {
@@ -2701,7 +2781,7 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             }
                             // Responses 仅走 WB 上游；solo 管线兜底按 OpenAI 透传
                             Protocol::Responses => {
-                                let (e, s, u) = sse::stream_convert_lines(lines, tx.clone(), &chat_id, &model, tool_alias.as_ref());
+                                let (e, s, u) = sse::stream_convert_lines(lines, tx.clone(), &chat_id, tool_alias.as_ref());
                                 (e, s, u)
                             }
                         };
@@ -2727,10 +2807,28 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
                             let (pt, ct) = up_usage.as_ref().map(extract_tokens).unwrap_or((0, 0));
                             // M4 审查修复：缓存读 tokens 旁路入账（宽口径别名提取；
                             // 上游未下发得 0 不入账，与 credits「不得伪造」口径一致）
+                            let sse_cached =
+                                up_usage.as_ref().map(super::wb_sse::cached_tokens_of).unwrap_or(0);
                             state.record_usage_cached(
                                 super::usage::UsageBucket::Trae,
-                                up_usage.as_ref().map(super::wb_sse::cached_tokens_of).unwrap_or(0),
+                                sse_cached,
                             );
+                            // issue #251 请求级缓存回查（判据 1 三条同判：本轮成功 +
+                            // prompt_tokens > 0 + SSE 未给出非零命中 + 有 session_id）：
+                            // 异步旁路调 get_session_usage 按 session 差值对账，
+                            // 结果入 reconciled_cached_tokens 独立维度（不阻塞主链路）
+                            if error_info.is_none() && pt > 0 && sse_cached == 0 {
+                                if let Some(sid) =
+                                    super::trae_reconcile::take_session_id(&session_sniff)
+                                {
+                                    super::trae_reconcile::spawn_reconcile(
+                                        state.clone(),
+                                        win_uid.clone(),
+                                        sid,
+                                        pt,
+                                    );
+                                }
+                            }
                             state.record_usage_ttfb(
                                 false, &model, &win_uid, &key_id, error_info.is_none(), true,
                                 duration_ms, pt, ct, ttfb_ms,
@@ -3102,7 +3200,73 @@ fn stream_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, str
 
 async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: String, stream: bool, start_ts: std::time::Instant, proto: Protocol, key_id: String, guard: InflightGuard) -> Response {
     // P2 修复：聚合含分级重试（RetrySame 退避 std::thread::sleep 最长 60s×N），
-    // 长阻塞占主池会饿死鉴权等短任务，迁入 stream_runtime 专用阻塞池。
+    // 长阻塞占主池会饿死鉴权等短任务，迁入 stream_runtime 专用阻塞池
+    let result = run_trae_aggregate_inner(state, body_vec, model, stream, start_ts, proto, key_id, guard, Vec::new(), TraeAggregateSink::Json).await;
+
+    match result {
+        Ok(resp) => Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(resp.to_string()))
+            .unwrap_or_else(|_| {
+                Response::builder()
+                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                    .body(Body::from("internal server error"))
+                    .unwrap()
+            }),
+        Err(AggregateFail::NoHealthy(msg)) => match proto {
+            Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
+                openai_error(StatusCode::SERVICE_UNAVAILABLE, "no_healthy_account", &msg)
+            }
+            Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", &msg),
+        },
+        // 聚合路径恒空链，不可达；对齐 trait 完备性兜底为 503
+        Err(AggregateFail::Transferred) => match proto {
+            Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
+                openai_error(StatusCode::SERVICE_UNAVAILABLE, "no_healthy_account", "cross-pool transfer state leak")
+            }
+            Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", "cross-pool transfer state leak"),
+        },
+        Err(AggregateFail::Upstream(status, msg)) => {
+            // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
+            //（join error 已由内核映射为 Upstream(500)，独立 join 臂不再需要）
+            let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+            match proto {
+                Protocol::Anthropic => anthropic_error(sc, "api_error", &msg),
+                _ => openai_error(sc, "upstream_error", &msg),
+            }
+        }
+    }
+}
+
+/// Trae 聚合内核出口（issue #241）：Json = 现状聚合行为；Sse = 伪流式壳使用
+pub(crate) enum TraeAggregateSink {
+    /// 现状聚合：成功 completion 由薄壳投影 JSON 响应
+    Json,
+    /// 伪流式（issue #241）：成功 completion 就地合成 SSE 帧序列下发；
+    /// 轮换耗尽 / Fatal 均内核内错误帧收尾（防 HTTP 200 后静默断流）
+    Sse {
+        tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    },
+}
+
+/// Trae 聚合内核（issue #241 抽出）：aggregate_chat 闭包主体参数化——
+/// Json 出口行为与抽出前一致；Sse 出口供 trae_pseudo_stream_chat 复用同一
+/// 取号/重试/换号/粘性/指纹清洗管线（流内 4054/断流/空完成全部可无损换号重试）
+#[allow(clippy::too_many_arguments)]
+async fn run_trae_aggregate_inner(
+    state: Arc<ApiSharedState>,
+    body_vec: Vec<u8>,
+    model: String,
+    stream: bool,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+    // S3：聚合路径恒空链（现状，wb_aggregate_chat 同口径）；S5 伪流式入口传
+    // 调度链 r.fallback_chain——耗尽时 Trae 作为移交发起方跨池移交
+    fallback: Vec<super::dispatch::PoolCandidate>,
+    sink: TraeAggregateSink,
+) -> Result<serde_json::Value, AggregateFail> {
     // Key 绑定 trae 的约束在闭包外解析（clone 进闭包，锁外取号）
     let (trae_allowed, trae_dedicated) = trae_pool_constraints(&state, &key_id);
     let result = super::stream_runtime().spawn_blocking(move || {
@@ -3117,7 +3281,7 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
         let sticky_key = SessionKey::from_slice(&body_vec);
         // 空指纹（无 messages / 无 conversation_id）不可粘
         let sticky_usable = !sticky_key.cache_key().ends_with(':');
-        let sticky0: Option<String> = if sticky_usable {
+        let sticky0: Option<(String, bool)> = if sticky_usable {
             state
                 .trae_sticky
                 .resolve(&sticky_key, now_ts() as i64)
@@ -3125,17 +3289,20 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                     if trae_allowed.as_ref().is_some_and(|a| !a.contains(&b.uid)) {
                         return None;
                     }
-                    state.pool.pick_by_uid(&b.uid, false).map(|_| b.uid)
+                    state
+                        .pool
+                        .pick_by_uid(&b.uid, false)
+                        .map(|_| (b.uid, b.explicit))
                 })
         } else {
             None
         };
         // 首选：粘性 > 调度策略；绑定回写用会话键占位 conv_id（仅落库留档）
         let sticky_conv = sticky_key.cache_key();
-        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|u| {
+        let mut first_pick: Option<super::pool::PickedAccount> = sticky0.as_ref().and_then(|(u, explicit)| {
             state
                 .pool
-                .pick_sticky_yield(u, trae_allowed.as_ref(), false)
+                .pick_sticky_yield(u, trae_allowed.as_ref(), false, *explicit)
                 .map(|(p, ev)| {
                     if let Some(ev) = ev {
                         state.logger.log_sched_event(&ev);
@@ -3242,6 +3409,10 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
             loop {
                 match make_upstream_request(&picked.jwt, &picked.uid, &picked.device_id, &picked.machine_id, &converted) {
                     Ok((reader, primary_hdr)) => {
+                        // issue #251：metadata session_id 嗅探旁路——字节原样透传，
+                        // 聚合器无感；转换完成后取值供回查触发判据使用
+                        let (mut sniff_reader, _session_sniff) =
+                            super::trae_reconcile::SniffingReader::new(reader);
                         let chat_id = match proto {
                             Protocol::OpenAi => format!("chatcmpl-{}", now_ts()),
                             Protocol::OpenAiText => format!("cmpl-{}", now_ts()),
@@ -3249,11 +3420,11 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                             Protocol::Responses => format!("resp_{}", now_ts()),
                         };
                         let (resp, error_info) = match proto {
-                            Protocol::OpenAi => sse::aggregate(reader, &chat_id, &model, tool_alias.as_ref()),
-                            Protocol::OpenAiText => sse::aggregate_text(reader, &chat_id, &model),
-                            Protocol::Anthropic => sse::aggregate_anthropic(reader, &chat_id, &model, tool_alias.as_ref()),
+                            Protocol::OpenAi => sse::aggregate(&mut sniff_reader, &chat_id, tool_alias.as_ref()),
+                            Protocol::OpenAiText => sse::aggregate_text(&mut sniff_reader, &chat_id, &model),
+                            Protocol::Anthropic => sse::aggregate_anthropic(&mut sniff_reader, &chat_id, &model, tool_alias.as_ref()),
                             // Responses 仅走 WB 上游；solo 管线兜底按 OpenAI 聚合
-                            Protocol::Responses => sse::aggregate(reader, &chat_id, &model, tool_alias.as_ref()),
+                            Protocol::Responses => sse::aggregate(&mut sniff_reader, &chat_id, tool_alias.as_ref()),
                         };
                         let duration_ms = start_ts.elapsed().as_millis() as u64;
                         match (resp, error_info) {
@@ -3280,10 +3451,24 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                                 // 用量记账（成功：token 数从聚合响应 usage 提取）
                                 let (pt, ct) = r.get("usage").map(extract_tokens).unwrap_or((0, 0));
                                 // M4 审查修复：缓存读 tokens 旁路入账（未下发得 0 不入账）
+                                let sse_cached =
+                                    r.get("usage").map(super::wb_sse::cached_tokens_of).unwrap_or(0);
                                 state.record_usage_cached(
                                     super::usage::UsageBucket::Trae,
-                                    r.get("usage").map(super::wb_sse::cached_tokens_of).unwrap_or(0),
+                                    sse_cached,
                                 );
+                                // issue #251 请求级缓存回查（判据 1 三条同判，与流式
+                                // 路径同口径）：异步旁路差值对账，独立维度不混算
+                                if pt > 0 && sse_cached == 0 {
+                                    if let Some(sid) = sniff_reader.take_session_id() {
+                                        super::trae_reconcile::spawn_reconcile(
+                                            state.clone(),
+                                            picked.uid.clone(),
+                                            sid,
+                                            pt,
+                                        );
+                                    }
+                                }
                                 state.record_usage(
                                     false, &model, &picked.uid, &key_id, true, stream,
                                     duration_ms, pt, ct,
@@ -3302,7 +3487,19 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                                 if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
                                     state.logger.log_debug(&picked.uid, &converted, Some(r.to_string().as_bytes()), 200, None);
                                 }
-                                return Ok(r);
+                                // 出口分流（issue #241）：Json 带出 completion 由薄壳
+                                // 投影；Sse 就地合成下发（chat_id 已带前缀，对齐
+                                // wb_route::synthesize_sse 口径）
+                                return match sink {
+                                    TraeAggregateSink::Json => Ok(r),
+                                    TraeAggregateSink::Sse { tx } => {
+                                        super::wb_route::synthesize_sse(
+                                            &tx, proto, &r, &chat_id, &model,
+                                            &std::collections::HashSet::new(),
+                                        );
+                                        Ok(json!({}))
+                                    }
+                                };
                             }
                             (None, Some((code, msg))) => {
                                 // 传输层掐断预检（issue #158 报错A，P2-1 聚合侧补齐，
@@ -3375,6 +3572,16 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                                     // 复现同类错误，轮换只会打满整池后报 503（issue 实测
                                     // 双账号被连打）。终止轮换，按 400 透传上游错误
                                     //（不记 note_error，账号健康度不受影响）
+                                    // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧
+                                    // 收尾防静默断流（口径同 wb_route Sse Fatal）
+                                    if let TraeAggregateSink::Sse { tx } = &sink {
+                                        let fatal_msg = format!(
+                                            "upstream code={} msg={}",
+                                            code,
+                                            safe_slice(&msg, 300)
+                                        );
+                                        send_trae_pseudo_error_frame(&tx, proto, 400, &fatal_msg);
+                                    }
                                     return Err(AggregateFail::Upstream(
                                         400,
                                         format!("upstream code={} msg={}", code, safe_slice(&msg, 300)),
@@ -3526,6 +3733,11 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                                 if state.debug_enabled.load(std::sync::atomic::Ordering::Relaxed) {
                                     state.logger.log_debug(&picked.uid, &converted, Some(resp_body.as_bytes()), status, Some(&msg));
                                 }
+                                // Sse 出口（伪流式）：HTTP 200 已发出，内核内错误帧收尾
+                                // 防静默断流（口径同 wb_route Sse Fatal）
+                                if let TraeAggregateSink::Sse { tx } = &sink {
+                                    send_trae_pseudo_error_frame(&tx, proto, i64::from(status), &msg);
+                                }
                                 return Err(AggregateFail::Upstream(status, msg));
                             }
                         }
@@ -3544,8 +3756,37 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
         // 池级指纹拦截短记忆（issue #122 缺口2）：空完成主导（指纹拦截）才标记，
         // TTL 内同池新请求直接激进起步，不再从零试探烧账号
         super::wb_payload::mark_channel_fp_block("trae", exhaust_tag == "CHANNEL_FINGERPRINT_BLOCK");
+        // 503 请求行前移到移交块之前（M-2 口径与 wb/qoder 三池同构：移交成功同样
+        // 留行 = 本池尝试记录）
         let diag = state.pool.diagnose();
-        // 用量记账（所有账号不可用）
+        state.logger.log_request(
+            "trae", "POST", proto.log_path(), &model, stream,
+            503, "none", duration_ms, &key_name, "",
+            Some(&exhaust_msg),
+        );
+        // F-81 跨池移交（Trae 作为发起方：trae → buddy/qoder/codearts；wb_pseudo_stream
+        // 同构先例）。A-1：usage none 行后置——移交成功由接收池落终态用量（含真实账号），
+        // 本池不再补 "none" 行，避免同一请求两条用量行（双记账）
+        if !fallback.is_empty() {
+            if let TraeAggregateSink::Sse { tx } = &sink {
+                if !tx.is_closed() {
+                    let chat_id = match proto {
+                        Protocol::OpenAi => format!("chatcmpl-{}", now_ts()),
+                        Protocol::OpenAiText => format!("cmpl-{}", now_ts()),
+                        Protocol::Anthropic => format!("msg_{}", now_ts()),
+                        Protocol::Responses => format!("resp_{}", now_ts()),
+                    };
+                    let ok = super::cross_pool::continue_stream_on_next_pool(
+                        &state, "trae", &fallback, &body_vec, proto, &key_id, &chat_id, tx,
+                        guard, &std::collections::HashSet::new(), start_ts,
+                    );
+                    if ok {
+                        return Err(AggregateFail::Transferred);
+                    }
+                }
+            }
+        }
+        // 用量记账（所有账号不可用，且移交未成功）
         state.record_usage(false, &model, "none", &key_id, false, stream, duration_ms, 0, 0);
         let diag_summary: Vec<String> = diag
             .iter()
@@ -3557,11 +3798,6 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                 format!("{}({}:{},cr={}{}{}{})", d.name, d.uid.get(..8).unwrap_or(&d.uid), d.reason, credits_str, cd_str, exp_str, dis_str)
             })
             .collect();
-        state.logger.log_request(
-            "trae", "POST", proto.log_path(), &model, stream,
-            503, "none", duration_ms, &key_name, "",
-            Some(&exhaust_msg),
-        );
         // 写入诊断日志
         {
             // issue #99 ① + #125 增强：影子风控收尾采样入内存环形缓冲（kind=empty），
@@ -3572,40 +3808,170 @@ async fn aggregate_chat(state: Arc<ApiSharedState>, body_vec: Vec<u8>, model: St
                 tried.len(), empty_hits, cut_hits, diag_summary.join(", "), sample_note,
             ));
         }
+        // Sse 出口（伪流式）：耗尽收尾错误帧防客户端静默断流（口径同
+        // wb_route::send_pseudo_exhaust_frame / 既有 stream_chat 耗尽收尾）
+        if let TraeAggregateSink::Sse { tx } = &sink {
+            match proto {
+                Protocol::OpenAi | Protocol::OpenAiText => {
+                    let err_body = json!({
+                        "error": {"message": exhaust_msg, "type": "api_error", "code": "no_healthy_account"}
+                    });
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {err_body}\n\n"))));
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
+                }
+                Protocol::Anthropic => {
+                    let err = json!({
+                        "type": "error",
+                        "error": {"type": "api_error", "message": exhaust_msg},
+                    });
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                        "event: error\ndata: {err}\n\n"
+                    ))));
+                }
+                Protocol::Responses => {
+                    let body = json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": format!("resp_{}", now_ts()),
+                            "object": "response",
+                            "status": "failed",
+                            "output": [],
+                            "error": {"code": "no_healthy_account", "message": exhaust_msg},
+                        },
+                    });
+                    let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                        "event: response.failed\ndata: {body}\n\n"
+                    ))));
+                }
+            }
+        }
         Err(AggregateFail::NoHealthy(exhaust_msg))
     })
     .await;
-
+    // 外层 unwrap JoinError（panic 展开兜底为 500 Upstream），内层透传内核结果
     match result {
-        Ok(Ok(resp)) => Response::builder()
-            .header("content-type", "application/json")
-            .body(Body::from(resp.to_string()))
-            .unwrap_or_else(|_| {
-                Response::builder()
-                    .status(StatusCode::INTERNAL_SERVER_ERROR)
-                    .body(Body::from("internal server error"))
-                    .unwrap()
-            }),
-        Ok(Err(AggregateFail::NoHealthy(msg))) => match proto {
-            Protocol::OpenAi | Protocol::OpenAiText | Protocol::Responses => {
-                openai_error(StatusCode::SERVICE_UNAVAILABLE, "no_healthy_account", &msg)
-            }
-            Protocol::Anthropic => anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", &msg),
-        },
-        Ok(Err(AggregateFail::Upstream(status, msg))) => {
-            // Fatal：上游错误体透传（不冷却），按协议格式化并保留上游状态码
-            let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-            match proto {
-                Protocol::Anthropic => anthropic_error(sc, "api_error", &msg),
-                _ => openai_error(sc, "upstream_error", &msg),
-            }
-        }
-        Err(e) => openai_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            &format!("task join error: {}", e),
-        ),
+        Ok(inner) => inner,
+        Err(join_err) => Err(AggregateFail::Upstream(
+            500,
+            format!("task join error: {}", join_err),
+        )),
     }
+}
+
+/// 伪流式 Fatal 错误帧（issue #241）：按客户端协议发错误帧收尾，防 HTTP 200
+/// 后静默断流。帧形态对齐 send_stream_error / send_pseudo_exhaust_frame
+fn send_trae_pseudo_error_frame(
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    proto: Protocol,
+    code: i64,
+    msg: &str,
+) {
+    match proto {
+        Protocol::OpenAi | Protocol::OpenAiText => {
+            let body = json!({
+                "error": {"message": msg, "type": "api_error", "code": code}
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!("data: {body}\n\n"))));
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from("data: [DONE]\n\n")));
+        }
+        Protocol::Anthropic => {
+            let err = json!({
+                "type": "error",
+                "error": {"type": "api_error", "message": msg},
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: error\ndata: {err}\n\n"
+            ))));
+        }
+        Protocol::Responses => {
+            let body = json!({
+                "type": "response.failed",
+                "response": {
+                    "id": format!("resp_{}", now_ts()),
+                    "object": "response",
+                    "status": "failed",
+                    "output": [],
+                    "error": {"code": code.to_string(), "message": msg},
+                },
+            });
+            let _ = tx.blocking_send(Ok(bytes::Bytes::from(format!(
+                "event: response.failed\ndata: {body}\n\n"
+            ))));
+        }
+    }
+}
+
+/// Trae 池伪流式（issue #241）：客户端 stream:true 时内部走 Trae 聚合内核，
+/// 成功后按 proto 合成 SSE 下发——流内 4054/断流/空完成全部可无损换号重试
+///（原流式路径流中报错只能透传给客户端）。keep-alive 注释帧间隔复用全局
+/// pseudo_keepalive_secs（issue #213 同款，防中间层空闲超时断连）
+pub(crate) fn trae_pseudo_stream_chat(
+    state: Arc<ApiSharedState>,
+    body_vec: Vec<u8>,
+    model: String,
+    start_ts: std::time::Instant,
+    proto: Protocol,
+    key_id: String,
+    guard: InflightGuard,
+    fallback: Vec<super::dispatch::PoolCandidate>,
+) -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+
+    // keep-alive ticker：wb_pseudo_stream 同款 watch + DoneSignal 范式；
+    // done_tx 随下方后台任务存续（keepalive=0 时无 ticker、也无 DoneSignal，
+    // 流由 SSE 帧发完自然终结）
+    let keepalive_secs = state
+        .pseudo_keepalive_secs
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let done_tx = if keepalive_secs > 0 {
+        let (done_tx, mut done_rx) = tokio::sync::watch::channel(false);
+        let tx2 = tx.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(keepalive_secs));
+            tick.tick().await; // 首个 tick 立即返回，跳过
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {
+                        if tx2.send(Ok(bytes::Bytes::from(": keep-alive\n\n"))).await.is_err() {
+                            break;
+                        }
+                    }
+                    // 主任务已结束：ticker 退出，放行流终结
+                    _ = done_rx.changed() => break,
+                }
+            }
+        });
+        Some(done_tx)
+    } else {
+        None
+    };
+
+    // 聚合含分级重试退避，迁入 stream_runtime 专用阻塞池（对齐 wb_pseudo_stream）。
+    // DoneSignal 随后台 async 任务存续（主任务结束 Drop → ticker 退出放行流终结），
+    // 不得创建在同步函数体（构造完 Response 返回即 drop，keep-alive 会立即失效）
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        let _done = done_tx.map(DoneSignal);
+        let _ = run_trae_aggregate_inner(
+            state2, body_vec, model, true, start_ts, proto, key_id, guard, fallback,
+            TraeAggregateSink::Sse { tx },
+        )
+        .await;
+        // 成功（SSE 已合成）/ 失败（错误帧已内核内收尾）均无需额外处理
+    });
+
+    let stream = ReceiverStream::new(rx);
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .header("cache-control", "no-cache")
+        .header("connection", "keep-alive")
+        .body(Body::from_stream(stream))
+        .unwrap_or_else(|_| {
+            Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from("internal server error"))
+                .unwrap()
+        })
 }
 
 // ==================== F-76③ 慢请求竞速对冲（Trae 池，wb_route/qoder_route 同构） ====================
@@ -3803,7 +4169,7 @@ fn race_trae_first_byte(
                 tool_alias: win_tool_alias,
             })
         }
-        Err(()) => Err(()),
+        Err(_) => Err(()),
     }
 }
 
@@ -4149,6 +4515,58 @@ fn safe_slice(s: &str, n: usize) -> &str {
 mod tests {
     use super::*;
 
+    // ==================== 模型锁 header 解析（issue #239） ====================
+
+    #[test]
+    fn header_model_lock_accepts_1_and_true_case_insensitive() {
+        let mk = |v: &str| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(
+                "x-aiwork-model-lock",
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+            h
+        };
+        // 1 / true / 大小写混合 / 带空白均锁定
+        for v in ["1", "true", "TRUE", "True", " 1 ", " true "] {
+            assert!(header_model_lock(&mk(v)), "value `{}` 应判锁定", v);
+        }
+        // 缺失 / 非 1|true 值 / 非 UTF-8 值不锁定
+        assert!(!header_model_lock(&axum::http::HeaderMap::new()));
+        for v in ["0", "false", "yes", "on", ""] {
+            assert!(!header_model_lock(&mk(v)), "value `{}` 不应判锁定", v);
+        }
+    }
+
+    // ==================== issue #239 批次审查：responses 降级候选 Intl 收录过滤 ====================
+
+    /// 与 dispatch t38/t38a 同口径的 /v1/responses 路径回归锁定：国际档开启 +
+    /// 双收录模型（glm-5.3 ∈ CN∩Intl，内置目录回退）时，resolve_wb_target 的
+    /// 降级候选须限 CN∩Intl 交集——wb 关 + intl 开时该请求整发 buddy-ai 池，
+    /// 仅 CN 收录的 hy4-preview 发往国际上游模型不存在。model_lock=true 时
+    /// 跳过降级刚性透传（fb2e0042 逃生口）
+    #[test]
+    fn resolve_wb_target_bg_downgrade_intl_filter_and_model_lock() {
+        let f = wl_fixture("t239wb");
+        f.state
+            .wb_bg_downgrade
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        f.state
+            .buddy_ai_enabled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        unified_catalog::save_whitelist(&f.dir, &[]).unwrap();
+        let bg = serde_json::json!({"model": "glm-5.3", "max_tokens": 16,
+               "messages": [{"role": "user", "content": "生成标题"}]});
+        let r = resolve_wb_target(&f.state, "glm-5.3", &bg, false).expect("CN 目录命中");
+        assert_eq!(
+            r.0, "hy3",
+            "国际档开启 + 双收录 → 降级候选限 CN∩Intl 交集（hy4-preview 仅 CN 收录被排除）"
+        );
+        // 模型锁逃生口：true → 跳过降级，指定模型刚性透传
+        let r = resolve_wb_target(&f.state, "glm-5.3", &bg, true).expect("CN 目录命中");
+        assert_eq!(r.0, "glm-5.3", "model_lock → 跳过后台任务降级");
+    }
+
     // ==================== 空 message 兜底（issue #71） ====================
 
     #[test]
@@ -4260,25 +4678,6 @@ mod tests {
         assert_eq!(tag_credit, "NO_HEALTHY_ACCOUNT_CREDIT");
     }
 
-    /// issue #217：全池都在换模型 ⇒ 必须报「套餐不覆盖该模型」，不能报无健康账号
-    /// （实测：账号 Available、积分充足，客户端却被导去排查账号）
-    #[test]
-    fn exhaust_message_reports_model_downgrade() {
-        let (msg, tag) = exhaust_message_with_downgrade("buddy", 0, 2, 2, 0, 0, 2);
-        assert_eq!(tag, "UPSTREAM_MODEL_DOWNGRADE");
-        assert!(msg.contains("model substitution"), "{msg}");
-        assert!(
-            !msg.contains("no healthy account"),
-            "不得误导为账号问题：{msg}"
-        );
-        // 仅部分账号降级 ⇒ 不吃这个分支（保留原有归因）
-        let (_, tag_part) = exhaust_message_with_downgrade("buddy", 0, 3, 3, 0, 0, 1);
-        assert_ne!(tag_part, "UPSTREAM_MODEL_DOWNGRADE");
-        // 传输掐断优先级更高（先判 cut）
-        let (_, tag_cut) = exhaust_message_with_downgrade("buddy", 0, 2, 2, 0, 2, 2);
-        assert_eq!(tag_cut, "TRANSPORT_CUT");
-    }
-
     #[test]
     fn exhaust_message_without_transport_cut_keeps_legacy_text() {
         let (msg, tag) = exhaust_message_with_transport_cut("trae", 0, 3, 0, 0, 0);
@@ -4344,51 +4743,6 @@ mod tests {
             enabled: false,
             disabled,
         }
-    }
-
-    // ============ 有效池判定（issue #T4.6：ctx / max_mode 的唯一来源） ============
-
-    /// 绑定池优先；绑定池没有该模型的源时，退回 dispatch 候选序首个可路由源。
-    ///
-    /// 这两条正是实测缺陷的回归防线：
-    /// - 绑 buddy 的 key 上 `glm-5.3`（trae+buddy 双源）→ 必须判 buddy，
-    ///   `max_mode` 因此为 false（Buddy 不注入 is_max_mode）；
-    /// - 未绑定的 key 上 `kimi-k3`（仅 trae 源）→ 必须判 trae，
-    ///   才能取到 Trae 实际生效窗口（此前取 buddy 口径压到 200K）。
-    #[test]
-    fn effective_pool_prefers_key_bind_then_candidate_order() {
-        // 双源：trae + buddy
-        let dual = um("glm-5.3", vec![src("buddy", false), src("trae", false)]);
-        assert_eq!(effective_pool_of(&dual, Some("trae")), Some("trae"), "绑定池优先");
-        assert_eq!(effective_pool_of(&dual, Some("buddy")), Some("buddy"), "绑定池优先");
-        // 未绑定：POOL_FIXED_ORDER 中 buddy 在 trae 之前
-        assert_eq!(effective_pool_of(&dual, None), Some("buddy"), "默认候选序 Buddy 优先");
-
-        // 仅 trae 源：即使绑 buddy，该模型也只能走 trae（绑池不产生能力）
-        let trae_only = um("kimi-k3", vec![src("trae", false)]);
-        assert_eq!(
-            effective_pool_of(&trae_only, Some("buddy")),
-            Some("trae"),
-            "绑定池无该模型源时退回候选序"
-        );
-        assert_eq!(effective_pool_of(&trae_only, None), Some("trae"));
-
-        // 源被禁用不算可用
-        let disabled_trae = um("m1", vec![src("trae", true), src("buddy", false)]);
-        assert_eq!(effective_pool_of(&disabled_trae, Some("trae")), Some("buddy"));
-
-        // bind_pool=buddy 时 buddy-ai 视为同族
-        let ai_only = um("intl-model", vec![src("buddy-ai", false)]);
-        assert_eq!(effective_pool_of(&ai_only, Some("buddy")), Some("buddy-ai"));
-        assert_eq!(effective_pool_of(&ai_only, Some("trae")), Some("buddy-ai"));
-    }
-
-    /// 全源被禁 ⇒ 无可路由池（调用方据此不发布该条目 / 不宣称任何能力）。
-    #[test]
-    fn effective_pool_none_when_all_sources_disabled() {
-        let ghost = um("m2", vec![src("trae", true), src("buddy", true)]);
-        assert_eq!(effective_pool_of(&ghost, None), None);
-        assert_eq!(effective_pool_of(&ghost, Some("trae")), None);
     }
 
     #[test]
@@ -4499,9 +4853,11 @@ mod tests {
             buddy_ai_account_model_cooldowns: std::sync::Mutex::new(std::collections::HashMap::new()),
             wb_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
             buddy_ai_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
+            trae_pseudo_stream: std::sync::atomic::AtomicBool::new(false),
             wb_retry_budget: std::sync::atomic::AtomicU32::new(0),
             buddy_ai_retry_budget: std::sync::atomic::AtomicU32::new(0),
             pseudo_keepalive_secs: std::sync::atomic::AtomicU64::new(5),
+            pseudo_ttft_fallback_secs: std::sync::atomic::AtomicU64::new(10),
             default_model: "deepseek-v4-flash".into(),
             data_dir: dir.clone(),
             total_requests: std::sync::atomic::AtomicU64::new(0),
@@ -4531,6 +4887,14 @@ mod tests {
                 super::super::wb_sticky::QODER_NS,
             ),
             qoder_sanitize: std::sync::atomic::AtomicBool::new(true),
+            codearts_pool: super::super::pool::ApiPool::new(),
+            codearts_enabled: std::sync::atomic::AtomicBool::new(false),
+            codearts_identity: None,
+            codearts_hedge_threshold_ms: std::sync::atomic::AtomicU64::new(0),
+            codearts_sticky_enabled: std::sync::atomic::AtomicBool::new(false),
+            codearts_sticky: super::super::wb_sticky::StickyStore::default(),
+            codearts_pool_sticky_ttl_secs: std::sync::atomic::AtomicU64::new(300),
+            codearts_sanitize: std::sync::atomic::AtomicBool::new(true),
             buddy_ai_sticky: super::super::wb_sticky::StickyStore::with_ns(
                 super::super::wb_sticky::BUDDY_AI_NS,
             ),

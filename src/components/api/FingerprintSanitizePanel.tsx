@@ -187,7 +187,9 @@ export default function FingerprintSanitizePanel() {
     }, 3000);
   };
 
-  /** 保存前置校验：from 必填且全局唯一（from 是改写锚点，重复会导致不可预期次序） */
+  /** 保存前置校验：from 必填且全局唯一（from 是改写锚点，重复会导致不可预期次序）；
+   * 空规则防护（issue #240）：to===from 的规则命中后原样透传（清洗零效果），
+   * 且合并语义下同名覆盖会让内置真实改写失效——静默废掉该指纹的内置清洗 */
   const validate = (): string | null => {
     const seen = new Set<string>();
     for (let i = 0; i < rows.length; i++) {
@@ -195,6 +197,9 @@ export default function FingerprintSanitizePanel() {
       if (!from) return `第 ${i + 1} 条规则的「原文指纹」不能为空`;
       if (seen.has(from)) return `「原文指纹」重复：${from.slice(0, 40)}…`;
       seen.add(from);
+      const to = rows[i].rule.to;
+      if (to !== null && to.trim() === from)
+        return `第 ${i + 1} 条规则的「改写为」与「原文指纹」相同（空规则：指纹原样透传且覆盖内置改写）——如需停用请勾选「停用」，否则请填写中性改写`;
     }
     return null;
   };
@@ -301,6 +306,7 @@ export default function FingerprintSanitizePanel() {
             （逐字匹配，无正则），按列表顺序应用。
           </p>
           <p className="mt-1 opacity-80">
+            CodeArts 池转发管线暂未接入清洗改写，原名透传。
             规则表为增量覆盖：内置默认表始终生效，此处可覆盖、追加或停用（停用 =
             从生效表移除该规则，原句不再改写）。保存即对下一条请求生效，无需重启网关；
             {builtin ? '当前生效内置默认规则，保存后成为自定义覆盖副本。' : '当前为自定义覆盖副本（默认表仍在其下生效）。'}
@@ -363,7 +369,7 @@ export default function FingerprintSanitizePanel() {
             <span className="min-w-0">
               <span className="block text-xs text-slate-700 dark:text-zinc-200">Qoder 池</span>
               <span className="block text-[11px] leading-4 text-slate-400 dark:text-zinc-500">
-                独立开关（qoder_sanitize，issue #158）：空完成影子风控治理管线总闸，与上方开关互不影响
+                独立开关（qoder_sanitize）：空完成影子风控治理管线总闸，与上方开关互不影响
               </span>
             </span>
           </label>

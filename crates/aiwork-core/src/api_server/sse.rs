@@ -184,20 +184,15 @@ pub fn stream_convert_lines(
     lines: InterruptibleLines,
     sender: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
     chat_id: &str,
-    model: &str,
     tool_alias: Option<&ToolAliasReverse>,
 ) -> (Option<(i64, String)>, bool, Option<Value>) {
-    stream_convert_src(lines, sender, chat_id, model, tool_alias)
+    stream_convert_src(lines, sender, chat_id, tool_alias)
 }
 
-/// `model` 是**客户端请求的模型名**，原样回填每个 chunk 的 `model` 字段。
-/// 此前硬写空串：OpenAI 规范要求该字段回显模型，部分 SDK / 代理层 / 日志分析
-/// 会据此判定「响应来自哪个模型」，空串等于信息缺失（2026-11-28 实测确认）。
 fn stream_convert_src(
     mut src: LineSrc,
     sender: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
     chat_id: &str,
-    model: &str,
     tool_alias: Option<&ToolAliasReverse>,
 ) -> (Option<(i64, String)>, bool, Option<Value>) {
     let mut st = SseState::new();
@@ -227,7 +222,7 @@ fn stream_convert_src(
             "id": chat_id,
             "object": "chat.completion.chunk",
             "created": now_ts(),
-            "model": model,
+            "model": "",
             "choices": choices,
         });
         if pending_usage.is_some() {
@@ -335,6 +330,14 @@ fn stream_convert_src(
                     // 首个完成帧已发则忽略后续，防同一 SSE 流拼接第二份收尾帧
                     if saw_done {
                         continue;
+                    }
+                    // 审查修复（第三轮 Medium）：error→done 序列下真实业务错误优先——
+                    // error 未流出时延迟上抛（不 break），随后 done 会无条件以 EMPTY
+                    // 哨兵覆盖 error_info，真实错误丢失。已有错误且无内容直接收束；
+                    // 交叉审查回落：内容已流出时（error 后上游继续吐内容的罕见序列）
+                    // 不提前 break，回落正常收尾发 finish+[DONE]，防客户端收到截断流
+                    if error_info.is_some() && !has_content {
+                        break;
                     }
                     if !has_content {
                         // 空完成（影子风控/上游异常）：不发收尾帧，以哨兵错误上抛
@@ -538,6 +541,12 @@ fn stream_convert_text_src(
                     // 首个完成帧已发则忽略后续，防同一 SSE 流拼接第二份收尾帧
                     if saw_done {
                         continue;
+                    }
+                    // 审查修复（第三轮 Medium）：error→done 序列下真实业务错误优先，
+                    // 口径同 stream_convert_lines（已有错误且无内容才收束；内容已流出
+                    // 时回落正常收尾防截断流，同上）
+                    if error_info.is_some() && !has_content {
+                        break;
                     }
                     if !has_content {
                         // 空完成（影子风控/上游异常）：不发收尾帧，以哨兵错误上抛
@@ -815,7 +824,6 @@ fn collect_plain<R: Read + Send>(reader: R) -> PlainCollect {
 pub fn aggregate<R: Read + Send>(
     reader: R,
     chat_id: &str,
-    model: &str,
     tool_alias: Option<&ToolAliasReverse>,
 ) -> (Option<Value>, Option<(i64, String)>) {
     let mut c = collect_plain(reader);
@@ -876,7 +884,7 @@ pub fn aggregate<R: Read + Send>(
         "id": chat_id,
         "object": "chat.completion",
         "created": now_ts(),
-        "model": model,
+        "model": "",
         "choices": [{
             "index": 0,
             "message": message,
@@ -1359,6 +1367,15 @@ fn stream_convert_anthropic_src(
                     // 客户端属协议违规——首帧后静默忽略后续完成事件
                     if saw_done {
                         continue;
+                    }
+                    // 审查修复（第三轮 Medium）：error→done 序列下真实业务错误优先，
+                    // 口径同前两个转换器——error 未流出（message_started=false 且
+                    // tools 空）且随后 done 无内容时，done 会以 EMPTY 哨兵覆盖
+                    // error_info，此处提前收束保留真实错误；交叉审查回落：内容已流出
+                    // 时（error 后上游继续吐内容的罕见序列）不提前 break，回落正常
+                    // 收尾发 message_delta/message_stop，防客户端收到截断流
+                    if error_info.is_some() && !(message_started || !tools.is_empty()) {
+                        break;
                     }
                     if !ev.finish_reason.is_empty() {
                         finish_reason = ev.finish_reason;
@@ -2037,7 +2054,6 @@ mod tests {
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
             tx,
             "c1",
-            "test-model",
             None,
         );
         assert_eq!(error_info, None, "done 后迟到的 error 不得改写终态");
@@ -2089,45 +2105,11 @@ mod tests {
             "event: error\ndata: {\"code\":500,\"message\":\"迟到错误\"}\n",
             "\n",
         );
-        let (resp, err) = aggregate(sse.as_bytes(), "c1", "test-model", None);
+        let (resp, err) = aggregate(sse.as_bytes(), "c1", None);
         assert!(err.is_none(), "done 后迟到的 error 不得改写终态：{err:?}");
         let resp = resp.expect("完整聚合的 completion 应保留");
         assert_eq!(resp["choices"][0]["message"]["content"], "答");
         assert_eq!(resp["choices"][0]["finish_reason"], "stop");
-    }
-
-    /// 响应 `model` 字段回显客户端请求的模型名（2026-11-28 实测缺陷：此前硬写空串）。
-    ///
-    /// OpenAI 规范要求该字段回显模型；空串会让 SDK / 代理层 / 日志分析无法判定
-    /// 实际服务的模型（用户排查「返回空回复是否故障」时也被这点误导）。
-    #[test]
-    fn responses_echo_requested_model() {
-        // 非流式聚合出口
-        let sse = "event: output\ndata: {\"response\":\"ok\"}\n\nevent: done\ndata: {\"finish_reason\":\"stop\"}\n\n";
-        let (resp, err) = aggregate(sse.as_bytes(), "c1", "glm-5.3", None);
-        assert!(err.is_none());
-        assert_eq!(resp.unwrap()["model"], json!("glm-5.3"), "非流式必须回显模型");
-
-        // 流式 chunk 出口
-        let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
-        let _ = stream_convert_lines(
-            InterruptibleLines::from_iterator(Box::new(
-                sse.lines().map(str::to_string).collect::<Vec<_>>().into_iter(),
-            )),
-            tx,
-            "c1",
-            "kimi-k3",
-            None,
-        );
-        let events = collect_events(rx);
-        assert!(
-            events.iter().any(|e| e.contains("\"model\":\"kimi-k3\"")),
-            "流式 chunk 必须回显模型：{events:?}"
-        );
-        assert!(
-            !events.iter().any(|e| e.contains("\"model\":\"\"")),
-            "不得出现空 model：{events:?}"
-        );
     }
 
     /// 聚合侧同族回归（Anthropic）：done 收口后迟到的 error 不得丢弃已完整聚合
@@ -2159,12 +2141,12 @@ mod tests {
         let cursor_lines =
             std::io::Cursor::new(input).lines().map(|l| l.expect("读行失败"));
         let (e1, s1, _) =
-            stream_convert_lines(InterruptibleLines::from_iterator(Box::new(cursor_lines)), tx, "c1", "test-model", None);
+            stream_convert_lines(InterruptibleLines::from_iterator(Box::new(cursor_lines)), tx, "c1", None);
         // 内存切分形态（首字超时包装产物形态）
         let (tx2, rx2) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
         let lines: InterruptibleLines =
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string)));
-        let (e2, s2, _) = stream_convert_lines(lines, tx2, "c1", "test-model", None);
+        let (e2, s2, _) = stream_convert_lines(lines, tx2, "c1", None);
         assert_eq!(e1, e2);
         assert_eq!(s1, s2);
         let a = collect_events(rx).join("\n");
@@ -2185,7 +2167,6 @@ mod tests {
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
             tx,
             "c1",
-            "test-model",
             None,
         );
         let (code, msg) = error_info.expect("空完成必须返回哨兵错误");
@@ -2208,7 +2189,6 @@ mod tests {
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
             tx,
             "c1",
-            "test-model",
             None,
         );
         let (code, _msg) = error_info.expect("EOF 零内容必须返回哨兵错误");
@@ -2296,7 +2276,7 @@ mod tests {
             err: "http2 stream error RST_STREAM",
         })
         .expect("首行应正常产出");
-        let (error_info, sent_any, _) = stream_convert_lines(src, tx, "c1", "test-model", None);
+        let (error_info, sent_any, _) = stream_convert_lines(src, tx, "c1", None);
         let (code, msg) = error_info.expect("掐断应上抛哨兵");
         assert_eq!(code, crate::api_server::TRANSPORT_CUT_CODE);
         assert!(crate::api_server::is_transport_cut(code, &msg));
@@ -2324,7 +2304,7 @@ mod tests {
             err: "connection reset by peer",
         })
         .expect("首行应正常产出");
-        let (error_info, sent_any, _) = stream_convert_lines(src, tx, "c1", "test-model", None);
+        let (error_info, sent_any, _) = stream_convert_lines(src, tx, "c1", None);
         let (code, msg) = error_info.expect("掐断应上抛哨兵");
         assert_eq!(code, crate::api_server::TRANSPORT_CUT_CODE);
         assert!(crate::api_server::is_transport_cut(code, &msg));
@@ -2346,7 +2326,7 @@ mod tests {
             err: "weird os error 42",
         })
         .expect("首行应正常产出");
-        let (error_info, sent_any, _) = stream_convert_lines(src, tx, "c1", "test-model", None);
+        let (error_info, sent_any, _) = stream_convert_lines(src, tx, "c1", None);
         let (code, _msg) = error_info.expect("EOF 零内容仍应命中空完成哨兵");
         assert_eq!(code, crate::api_server::EMPTY_COMPLETION_CODE);
         assert!(!sent_any);
@@ -2407,7 +2387,6 @@ mod tests {
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
             tx,
             "c1",
-            "test-model",
             None,
         );
         assert!(error_info.is_none(), "有内容不得触发哨兵");
@@ -2426,7 +2405,7 @@ mod tests {
             pos: 0,
             err: "http2 stream error RST_STREAM",
         };
-        let (resp, err) = aggregate(reader, "c1", "test-model", None);
+        let (resp, err) = aggregate(reader, "c1", None);
         assert!(resp.is_none(), "截断的部分响应必须丢弃，不得当成功交付");
         let (code, msg) = err.expect("断流必须转错误通道");
         assert_eq!(code, crate::api_server::TRANSPORT_CUT_CODE);
@@ -2444,7 +2423,7 @@ mod tests {
             pos: 0,
             err: "connection reset by peer",
         };
-        let (resp, err) = aggregate(reader, "c1", "test-model", None);
+        let (resp, err) = aggregate(reader, "c1", None);
         assert!(resp.is_none());
         let (code, msg) = err.expect("零内容断流也必须上抛哨兵");
         assert!(crate::api_server::is_transport_cut(code, &msg));
@@ -2461,7 +2440,7 @@ mod tests {
             pos: 0,
             err: "http2 stream error RST_STREAM",
         };
-        let (resp, err) = aggregate(reader, "c1", "test-model", None);
+        let (resp, err) = aggregate(reader, "c1", None);
         assert!(err.is_none(), "已收到 done 后的连接收尾错误不得推翻完整响应");
         let resp = resp.expect("完整响应应正常返回");
         assert_eq!(resp["choices"][0]["message"]["content"], "complete");
@@ -2492,7 +2471,7 @@ mod tests {
             "event: output\ndata: {\"response\":\"\",\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"北京\\\"}\"}}]}\n\n",
             "event: done\ndata: {\"finish_reason\":\"tool_calls\"}\n\n",
         );
-        let (resp, err) = aggregate(std::io::Cursor::new(input), "c1", "test-model", None);
+        let (resp, err) = aggregate(std::io::Cursor::new(input), "c1", None);
         assert!(err.is_none());
         let resp = resp.expect("tool_calls 流必须产出聚合结果");
         let msg = &resp["choices"][0]["message"];
@@ -2523,7 +2502,6 @@ mod tests {
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
             tx,
             "c1",
-            "test-model",
             None,
         );
         assert!(error_info.is_none());
@@ -2559,7 +2537,6 @@ mod tests {
                 )),
                 tx,
                 "c1",
-                "test-model",
                 None,
             );
             assert!(error_info.is_none());
@@ -2583,7 +2560,6 @@ mod tests {
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
             tx,
             "c1",
-            "test-model",
             None,
         );
         assert!(error_info.is_none());
@@ -2600,7 +2576,6 @@ mod tests {
             InterruptibleLines::from_iterator(Box::new(input.lines().map(str::to_string))),
             tx,
             "c1",
-            "test-model",
             None,
         );
         assert!(error_info.is_none());
@@ -2620,7 +2595,7 @@ mod tests {
             "event: output\ndata: {\"response\":\"\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"run\",\"arguments\":\"{}\"}}]}\n\n",
             "event: done\ndata: {\"finish_reason\":\"stop\"}\n\n",
         );
-        let (resp, err) = aggregate(std::io::Cursor::new(input), "c1", "test-model", None);
+        let (resp, err) = aggregate(std::io::Cursor::new(input), "c1", None);
         assert!(err.is_none());
         let resp = resp.expect("聚合结果");
         assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
@@ -2886,7 +2861,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(64);
         let lines: InterruptibleLines =
             InterruptibleLines::from_iterator(Box::new(ALIAS_TOOL_SSE.lines().map(str::to_string)));
-        let (e, s, _) = stream_convert_lines(lines, tx, "c1", "test-model", Some(&alias_reverse()));
+        let (e, s, _) = stream_convert_lines(lines, tx, "c1", Some(&alias_reverse()));
         assert_eq!(e, None);
         assert!(s);
         let joined = collect_events(rx).join("\n");
@@ -2902,7 +2877,7 @@ mod tests {
     /// OpenAI 非流式聚合：合并后 tool_calls.function.name 回改原名
     #[test]
     fn tool_alias_reverse_applied_on_aggregate() {
-        let (v, err) = aggregate(std::io::Cursor::new(ALIAS_TOOL_SSE), "c1", "test-model", Some(&alias_reverse()));
+        let (v, err) = aggregate(std::io::Cursor::new(ALIAS_TOOL_SSE), "c1", Some(&alias_reverse()));
         assert!(err.is_none());
         let v = v.expect("聚合应产出消息");
         assert_eq!(

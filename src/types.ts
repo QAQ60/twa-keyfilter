@@ -21,8 +21,15 @@ export type ViewKey =
   | 'qoder-accounts'
   | 'qoder-checkin'
   | 'qoder-credits'
+  | 'codearts-credits'
   | 'qoder-api-service'
   | 'qoder-settings'
+  // CodeArts（华为云码道，国内站）应用页面（AK/SK 录入 + 签到 + 积分 + 网关资源调度）
+  | 'codearts-overview'
+  | 'codearts-accounts'
+  | 'codearts-checkin'
+  | 'codearts-api-service'
+  | 'codearts-settings'
   // BuddyAI 应用页面（buddy-ai 国际版独立池；六页子导航对齐国内 Buddy，应用显示默认不展示）
   | 'buddyai-overview'
   | 'buddyai-accounts'
@@ -31,14 +38,15 @@ export type ViewKey =
   | 'buddyai-api-service'
   | 'buddyai-settings';
 
-/** 侧边栏应用切换（左下角 Tab）：Trae 菜单 / Buddy 菜单 / Qoder 菜单 / BuddyAI（buddy-ai 国际版） */
-export type AppKey = 'trae' | 'buddy' | 'qoder' | 'buddy-ai';
+/** 侧边栏应用切换（左下角 Tab）：Trae 菜单 / Buddy 菜单 / Qoder 菜单 / CodeArts / BuddyAI（buddy-ai 国际版） */
+export type AppKey = 'trae' | 'buddy' | 'qoder' | 'codearts' | 'buddy-ai';
 
 /** 各应用的默认落地页 */
 export const APP_HOME_VIEW: Record<AppKey, ViewKey> = {
   trae: 'dashboard',
   buddy: 'buddy-overview',
   qoder: 'qoder-overview',
+  codearts: 'codearts-overview',
   'buddy-ai': 'buddyai-overview',
 };
 
@@ -232,10 +240,16 @@ export interface Settings {
    * 未提及的应用由 getOrderedApps 按默认顺序补在末尾——新版本新增应用对老配置天然兼容
    */
   app_order: AppKey[];
+  /** Trae 每日签到调度开关（issue #255，默认开，环境配置页可关；调度器与 CLI 计划任务共用） */
+  trae_checkin_enabled: boolean;
+  /** Trae 每日签到随机时刻开关（默认关 = 固定时刻调度；开启后每天为每账号规划随机时刻，白天为主、账号 ≥5 固定 1 个晚间） */
+  trae_checkin_random: boolean;
   /** Trae 签到多账号间隔秒（默认 3s，0=关闭；防上游频控） */
   trae_checkin_gap_secs: number | null;
   /** WorkBuddy 签到/成长多账号间隔秒（默认 3s，0=关闭；两轮共用） */
   wb_checkin_gap_secs: number | null;
+  /** WorkBuddy 每日签到随机时刻开关（默认关 = 固定时刻调度） */
+  wb_checkin_random: boolean;
   /** Qoder 签到多账号间隔秒（默认 3s，0=关闭） */
   qoder_checkin_gap_secs: number | null;
   // ── Qoder 调度字段（对齐 main 3.7.x；docker 后端调度走 scheduler_cfg，这些字段经
@@ -259,10 +273,19 @@ export interface Settings {
    * 系统设置-应用显示面板勾选后生效
    */
   buddy_ai_visible: boolean;
+  /**
+   * CodeArts（华为云码道）应用 Tab 显示开关（默认 false = 不展示）。
+   * 与 buddy-ai 同构的独立 opt-in 开关：存量配置 hidden_apps 已持久化为 []，
+   * 借道隐藏列表无法区分「默认隐藏」与「用户显式取消隐藏」；
+   * 系统设置-应用显示面板勾选后生效
+   */
+  codearts_visible: boolean;
   /** buddy-ai 每日活跃打卡调度开关（默认关，国际档显式开启制） */
   buddy_ai_checkin_enabled: boolean;
   /** buddy-ai 打卡调度时刻 HH:MM（默认 09:20） */
   buddy_ai_checkin_hhmm: string;
+  /** buddy-ai 每日打卡随机时刻开关（默认关 = 固定时刻调度） */
+  buddy_ai_checkin_random: boolean;
   /** buddy-ai 打卡多账号间隔秒（默认 3，0 = 关闭） */
   buddy_ai_checkin_gap_secs: number | null;
   /** buddy-ai 凭证兜底续期调度开关（默认开，lazy 48h——AT 到期前 48h 内才真正刷新） */
@@ -283,6 +306,10 @@ export interface Settings {
   buddy_ai_catalog_sync_enabled: boolean;
   /** buddy-ai 模型目录同步时刻 HH:MM（默认 05:55） */
   buddy_ai_catalog_sync_hhmm: string;
+  /** CodeArts 模型目录每日同步开关（CodeArts 资源调度页，默认开；无账号时调度静默跳过） */
+  codearts_catalog_sync_enabled: boolean;
+  /** CodeArts 模型目录同步触发时刻 HH:MM（默认 05:58） */
+  codearts_catalog_sync_hhmm: string;
 }
 
 /** 指纹清洗规则档位：wb = WB 池（workbuddy-cn / 国内档）；buddy-ai = 国际档独立表 */
@@ -295,11 +322,12 @@ export interface SanitizeSwitches {
   qoder: boolean;
 }
 
-/** 池级伪流式开关视图（issue #213）：仅内存热切换、重启复位默认关
+/** 池级伪流式开关视图（issue #213 S7 起持久化保存，重启保留；trae = issue #241）
  * wb = Buddy CN 档（wb_pool）；buddy_ai = 国际档独立灰度 */
 export interface PseudoStreamSwitches {
   wb: boolean;
   buddy_ai: boolean;
+  trae: boolean;
 }
 
 /** 池级换号重试预算视图（issue #213）：0 = 旧行为（重试机会 = 池内账号数） */
@@ -511,7 +539,7 @@ export interface ApiLogRecentResult {
  *  disabled 为 L1 显式静态禁用（issue #145 渠道内单模型开关，meta.enabled=false），
  *  与运行时 enabled 徽章不同构：disabled 源不参与调度且不对外发布） */
 export interface UnifiedModelSource {
-  pool: 'trae' | 'buddy' | 'buddy-ai' | 'custom' | 'qoder';
+  pool: 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom' | 'codearts';
   rate: number | null;
   enabled: boolean;
   /** L1 显式禁用（issue #145）：true = 该源被管理端单模型开关停用 */
@@ -538,16 +566,22 @@ export interface UnifiedModel {
   sources: UnifiedModelSource[];
 }
 
-/** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set） */
+/** 调度节点：六个资源池 + 原位智能兜底节点。 */
+export type DispatchNode = 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom' | 'auto';
+
+/** 池间调度策略（data/dispatch_policy.json；dispatch_policy_get/set）。
+ *  strategy / priority / fallback 是旧字段，仅由后端兼容读取；前端只编辑 nodes。 */
 export interface DispatchPolicy {
-  /** smart = 智能调度（默认：到期→倍率/免费→积分多）；priority = 固定优先级 */
+  /** 旧字段：smart = 智能调度；priority = 固定优先级。nodes 存在时由 nodes 决定。 */
   strategy: 'smart' | 'priority';
-  /** 池优先级（priority 模式或 smart 并列时生效；取值 trae/buddy） */
+  /** 旧字段：auto 内全并列时的回退序，保存节点链时必须原样保留。 */
   priority: string[];
-  /** 模型级覆盖（键 canonical_id；显式覆盖不做智能重排） */
-  per_model: Record<string, string[]>;
-  /** 双源首选池不可用时按序回退 */
+  /** 模型级节点链（键 canonical_id）；严格按链，不 smart 重排、不补尾。 */
+  per_model: Record<string, DispatchNode[]>;
+  /** 旧字段：false 会把节点链截为首节点。前端保存节点链时置 true。 */
   fallback: boolean;
+  /** 全局节点链；undefined = 旧配置按 strategy/priority 映射，空数组 = [auto]。 */
+  nodes?: DispatchNode[];
   /** /v1/models 为多源同名模型附带池前缀别名条目（trae/xxx 等，issue #90 修复③a）；默认关 */
   model_source_labels: boolean;
   /** 账号保留剩余积分（issue #91）：剩余 ≤ 该值的账号暂停调度（0 = 关闭），默认 50 */
@@ -731,6 +765,26 @@ export interface ApiPoolFile {
   wb_tag_ids?: string[];
   /** Qoder 池标签筛选；空 = 不限 */
   qoder_tag_ids?: string[];
+  /** CodeArts 上游开关（华为云码道）：开启后 CodeArts 目录模型路由到 AK/SK 账号池（默认关） */
+  codearts_enabled?: boolean;
+  /** CodeArts 竞速对冲阈值毫秒；0 = 关闭 */
+  codearts_hedge_threshold_ms?: number;
+  /** CodeArts 会话粘性开关（默认开，serde default=true；保上游 prompt cache） */
+  codearts_sticky_enabled?: boolean;
+  /** CodeArts 池账号并发上限（默认 1；0 = 不限） */
+  codearts_account_concurrency_limit?: number;
+  /** CodeArts 池粘性 TTL 秒（默认 300） */
+  codearts_pool_sticky_ttl_secs?: number;
+  /** CodeArts 池显式会话粘性 TTL 秒（默认 1800） */
+  codearts_sticky_ttl_secs?: number;
+  /** CodeArts 池内调度策略；空 = 跟随 Trae 池 */
+  codearts_strategy?: string;
+  /** CodeArts 池入池白名单（ca- 账号 id）；空 = fail-open 全部入池 */
+  codearts_enabled_uids?: string[];
+  /** CodeArts 池分组筛选（共享分组 id）；空 = 不限 */
+  codearts_group_ids?: string[];
+  /** CodeArts 池标签筛选；空 = 不限 */
+  codearts_tag_ids?: string[];
 }
 
 /** 用量统计计数（按模型/账号/Key 维度，T1） */
@@ -761,6 +815,10 @@ export interface UsageDayView {
   completion_tokens: number;
   /** 缓存读 tokens 累计（M4 审查修复；上游未下发时为 0） */
   cached_tokens: number;
+  /** 缓存回查 tokens 累计（issue #251：get_session_usage 账单 session 差值对账，独立维度不与 cached_tokens 混算；仅 Trae 池非零） */
+  reconciled_cached_tokens?: number;
+  /** 缓存回查 input tokens 累计（issue #251：与上者同一账单快照的差值对，回查口径命中率 = Δcache/Δinput 的同源分母） */
+  reconciled_input_tokens?: number;
   /** 网关测量的累计消耗积分（issue #82 T2：仅 Qoder 桶非零；上游未下发 usage 的请求不计入） */
   credits: number;
   /** 上游计费原值（original_credits，峰谷折扣前），用于对账 */
@@ -1162,6 +1220,12 @@ export interface UsageSessionsResult {
   models: string[];
 }
 
+/** CodeArts 会话明细查询结果（官方每日用量落库；天×账号×模型聚合行模拟会话） */
+export interface CodeartsSessionsResult extends UsageSessionsResult {
+  /** 是否已有官网每日用量落库数据（false 时展示同步引导空态） */
+  has_data?: boolean;
+}
+
 // ---- 本地 Token 统计（桌面版专属：扫描本机 WB/CodeBuddy 客户端会话；Web 版恒为 null）----
 
 export interface WbTokenAgg {
@@ -1337,6 +1401,8 @@ export interface QoderAccountView {
 export interface QoderSettings {
   /** 启动自动补签 + 应用内调度器启用判定（默认开） */
   auto_checkin: boolean;
+  /** 每日签到随机时刻开关（默认关 = 固定时刻调度；开启后每天为每账号规划随机时刻，白天为主） */
+  checkin_random: boolean;
 }
 
 /** 账号池导出文件（M4：aiwork-qoder-pool；include_credentials=true 时 accounts[].credential 附带凭证副本，导出文件等同密码） */
@@ -1406,7 +1472,9 @@ export interface QoderCheckinDone {
   ok: number;
   already: number;
   failed: number;
-  /** 无签到任务跳过（2026-11-21 口径升级：空表 + 零可领盲发全 miss，均归 skip 非失败） */
+  /** 无签到任务跳过数（empty_campaigns：活动未开放/账号不在投放范围）：
+   * 不计入 failed（口径对齐 Rust skipped_empty_campaigns，2026-11-21 起 skip）；
+   * 人工「开始签到」轮次 empty>0 时前端弹框提示官网 */
   empty: number;
   /** failed 中「风控信任未建立（BLOCKED）」数：恢复需用户操作（切换账号+客户端建信任），
    * 自动重试无效（issue #190，口径对齐 Rust 侧） */
@@ -1493,4 +1561,218 @@ export interface ToolAliasMapView {
   rules: SanitizeRule[];
   updated_at: number | null;
   builtin?: boolean;
+}
+
+// ---- CodeArts（华为云码道，国内站；Rust commands/codearts；字段名严格 snake_case）----
+/** 账号视图（accounts_list）；AK/SK 只回显脱敏 AK，SK 永不回传前端 */
+export interface CodeartsAccountView {
+  id: string;
+  name: string;
+  /** 脱敏 AK（如 AK****XYZ），仅用于展示；完整凭证只在录入时提交一次 */
+  ak_masked?: string;
+  /** 分组 id（空串 = 未分组；后端 String 恒写非 null） */
+  group_id: string;
+  note: string;
+  has_credential: boolean;
+  credits_balance?: number | null;
+  credits_fetched_at?: string | null;
+  /** 套餐到期 Unix 秒（积分统计 end_date；长期有效/未查询缺省） */
+  credits_expire_at?: number | null;
+  /** 共享标签 tag id 列表（老后端缺省 undefined） */
+  tags?: string[];
+  /** 入池 Unix 秒（后端 i64 恒写数字） */
+  added_at?: number;
+  /** OAuth 凭据永久失效，需重新登录（6h 兜底刷新落库） */
+  needs_relogin?: boolean;
+  /** 需重登原因（静态描述，不含凭证） */
+  relogin_reason?: string;
+  /** 凭证来源：manual=手工 AK/SK / oauth=华为云 OAuth（空串或老后端缺省均不显示来源徽标） */
+  credential_source?: string;
+  /** 凭据到期 Unix 秒（OAuth 续期材料；0/缺省=未知或长期有效） */
+  cred_expires_at?: number;
+}
+
+/** CodeArts 导入预览（codearts_accounts_import_preview） */
+export interface CodeartsImportPreviewAccount {
+  /** 账号在文件 accounts 数组中的下标（导入时按此选择） */
+  index: number;
+  id: string;
+  name: string;
+  ak_masked: string;
+  /** manual | oauth | vault（仅展示，不含密钥） */
+  credential_source: string;
+  has_credential: boolean;
+  group_id: string | null;
+  /** 已在 CodeArts 账号池中（默认不勾选） */
+  exists: boolean;
+}
+
+export interface CodeartsImportPreview {
+  total: number;
+  accounts: CodeartsImportPreviewAccount[];
+  new_groups: { id: string; name: string; color: string; order: number }[];
+}
+
+/** CodeArts 导入报告（codearts_accounts_import） */
+export interface CodeartsImportReport {
+  total: number;
+  added: number;
+  skipped: number;
+  /** 被跳过的账号名（重复/无凭据/写盘失败），用于提示定位 */
+  skipped_names: string[];
+  groups_added: number;
+}
+
+/** 签到结果记录（checkin_results；逐账号逐日，补签/重试多轮并存） */
+export interface CodeartsCheckinRecord {
+  date: string;
+  time?: string;
+  user_id: string;
+  name: string;
+  status: string;
+  message?: string;
+  reward?: number;
+}
+
+/** codearts-checkin-progress NDJSON 单行：逐账号结果（index 为本轮序号，1 起） */
+export interface CodeartsCheckinLine {
+  index: number;
+  user_id: string;
+  name: string;
+  status: 'success' | 'already' | 'fail' | 'skip';
+  message?: string;
+  reward?: number;
+}
+
+/** 签到完成汇总（done 事件归约产物；原始事件 empty/blocked 老后端可缺省，
+ * 归约时经 num() 兜底恒为数字，故此处必填） */
+export interface CodeartsCheckinDone {
+  ok: number;
+  already: number;
+  failed: number;
+  empty: number;
+  blocked: number;
+}
+
+/** 单账号积分（credits_fetch 结果内 accounts[]；缺字段一律兜底） */
+export interface CodeartsCreditAccount {
+  user_id: string;
+  name?: string;
+  ok: boolean;
+  total?: number | null;
+  /** 套餐拆分（对齐官方「套餐与用量」页；后端 2026-11-23 起下发，老缓存缺省 null） */
+  used?: number | null;
+  /** 订购套餐（usageBasicPackageCredit）总额/剩余 */
+  basic_amount?: number | null;
+  basic_remain?: number | null;
+  /** 活动福利（usageBonusPackageCredit）总额/剩余 */
+  bonus_amount?: number | null;
+  bonus_remain?: number | null;
+  /** 即将到期额度（官方「xx 积分即将到期」口径） */
+  expiring?: number | null;
+  /** 账号级套餐到期 Unix 秒（积分统计 end_date） */
+  credits_expire_at?: number | null;
+  message?: string;
+}
+
+/** CodeArts 积分每日快照（codearts_credits_history；pk=date 同日覆盖） */
+export interface CodeartsCreditsSnapshot {
+  date: string;
+  ts?: number;
+  /** 全池剩余合计 */
+  total?: number | null;
+  /** 当日签到奖励合计（无签到流水恒 0） */
+  earned?: number | null;
+  /** 当日消耗合计（首日/账号数变动日 null → 差分不可比，不计入趋势） */
+  consumed?: number | null;
+  /** 逐账号明细（uid → 剩余/套餐拆分；供按账号筛选推导） */
+  accounts?: { user_id: string; total?: number | null; basic_remain?: number | null; bonus_remain?: number | null; expiring?: number | null }[];
+}
+
+/** CodeArts 积分历史（credits_history_list；{snapshots} 包装形状与 Buddy/Qoder 同契约） */
+export interface CodeartsCreditsHistoryResult {
+  snapshots: CodeartsCreditsSnapshot[];
+}
+
+/** 积分查询结果（credits_fetch） */
+export interface CodeartsCreditsResult {
+  ok: boolean;
+  cached?: boolean;
+  stale?: boolean;
+  stale_reason?: string;
+  accounts: CodeartsCreditAccount[];
+  total_balance?: number;
+  message?: string;
+}
+
+/** CodeArts 设置（settings_get / settings_set） */
+export interface CodeartsSettings {
+  /** 自动签到（默认开） */
+  auto_checkin?: boolean;
+  /** 签到时刻 HH:MM（老后端缺省 10:15） */
+  checkin_hhmm?: string;
+  /** 每日签到随机时刻开关（默认关 = 固定时刻调度） */
+  checkin_random?: boolean;
+  /** Token 定时续期开关（默认开）：codearts-refresh 按配置间隔惰性兜底刷新临期凭证 */
+  token_renew_enabled?: boolean;
+  /** Token 续期调度间隔（小时，1..=6，默认 1；老后端缺省经 serde default 回填） */
+  token_renew_interval_hours?: number;
+  /** 官方用量数据同步模式（默认 daily）：off/hourly/every_hours/daily */
+  usage_sync_mode?: string;
+  /** 官方用量同步 daily 模式触发时刻 HH:MM（默认 23:50） */
+  usage_sync_hhmm?: string;
+  /** 诊断落盘开关（默认关；开启后 codearts-diag 才允许写 data/codearts_diag.json） */
+  diag_enabled?: boolean;
+}
+
+/** CodeArts 官网每日用量单账号同步行（codearts_usage_sync） */
+export interface CodeartsUsageSyncAccountRow {
+  user_id: string;
+  name: string;
+  ok: boolean;
+  /** 落库行数 */
+  rows?: number;
+  /** 失败原因（OAuth 失效/无凭据/网络/HTTP 状态均透传） */
+  message?: string;
+  /** 凭据形态（oauth=OAuth 账号续期失败 / none=无凭据） */
+  source?: string;
+  http_status?: number;
+}
+
+/** CodeArts 官网每日用量同步结果 */
+export interface CodeartsUsageSyncResult {
+  ok: boolean;
+  accounts: CodeartsUsageSyncAccountRow[];
+  ok_count: number;
+  total_rows: number;
+  fetched_at_ms?: number;
+  message?: string;
+}
+
+/** CodeArts 官网每日用量明细行（天×账号×模型；会话明细官方源数据） */
+export interface CodeartsUsageDailyRow {
+  pk_id: string;
+  date: string;
+  user_id: string;
+  user_name: string;
+  model_id: string;
+  model: string;
+  service_function: string;
+  /** 输入 token */
+  pt: number;
+  /** 输出 token */
+  ct: number;
+  /** 总 token */
+  tokens: number;
+  /** 积分消耗 */
+  credits: number;
+  /** 智能体时长（秒） */
+  agent_duration: number;
+}
+
+/** CodeArts 官网每日用量同步状态 */
+export interface CodeartsUsageStatus {
+  has_data: boolean;
+  min_date: string | null;
+  last_sync_end: string | null;
 }

@@ -1,11 +1,11 @@
 /**
  * 全局 API 管理 · 用量统计（unified-api-gateway-design §5.2/§5.3）
  * days（Trae 桶）/ wb_days（Buddy 桶）/ buddy_ai_days（BuddyAI 桶）/
- * custom_days（自定义模型桶）/ qoder_days（Qoder 桶）
- * 五桶聚合，参数化资源池筛选（全部/Trae/Buddy/BuddyAI/Qoder/自定义）；
+ * custom_days（自定义模型桶）/ qoder_days（Qoder 桶）/ codearts_days（CodeArts 桶）
+ * 六桶聚合，参数化资源池筛选（全部/Trae/Buddy/BuddyAI/Qoder/CodeArts/自定义）；
  * 含模型分布 Top5（按所选池聚合）。
  * 数据源：api_usage_stats / api_wb_usage_stats / api_buddy_ai_usage_stats /
- * api_custom_usage_stats / api_qoder_usage_stats
+ * api_custom_usage_stats / api_qoder_usage_stats / api_codearts_usage_stats
  * （落盘数据，服务未运行也可查看，口径与键名不变 §9.6）。
  */
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
@@ -36,7 +36,7 @@ import type {
 } from '../../types';
 
 /** 资源池筛选（§5.2：全部/Trae/Buddy/BuddyAI 国际/Qoder/自定义模型） */
-export type PoolFilter = 'all' | 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'custom';
+export type PoolFilter = 'all' | 'trae' | 'buddy' | 'buddy-ai' | 'qoder' | 'codearts' | 'custom';
 
 const FILTER_LABELS: Record<PoolFilter, string> = {
   all: '全部',
@@ -44,6 +44,7 @@ const FILTER_LABELS: Record<PoolFilter, string> = {
   buddy: 'Buddy',
   'buddy-ai': 'BuddyAI',
   qoder: 'Qoder',
+  codearts: 'CodeArts',
   custom: '自定义',
 };
 
@@ -189,6 +190,7 @@ export default function UsageStatsPanel() {
   const [buddyAiUsage, setBuddyAiUsage] = useState<UsageDayView[]>([]);
   const [customUsage, setCustomUsage] = useState<UsageDayView[]>([]);
   const [qoderUsage, setQoderUsage] = useState<UsageDayView[]>([]);
+  const [codeartsUsage, setCodeartsUsage] = useState<UsageDayView[]>([]);
   const [loading, setLoading] = useState(false);
   // 审查修复（L30）：快速切换 7/14/30 天时并发 load 的旧响应可能晚于新响应到达，
   // 用序号门控：响应到达时仅当仍是最新一次发起才 setState，防止旧数据覆盖新结果
@@ -198,12 +200,13 @@ export default function UsageStatsPanel() {
     const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
-      const [trae, buddy, buddyAi, custom, qoder] = await Promise.all([
+      const [trae, buddy, buddyAi, custom, qoder, codearts] = await Promise.all([
         api.apiServer.usageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.wbUsageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.buddyAiUsageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.customUsageStats(d).catch(() => [] as UsageDayView[]),
         api.apiServer.qoderUsageStats(d).catch(() => [] as UsageDayView[]),
+        api.apiServer.codeArtsUsageStats(d).catch(() => [] as UsageDayView[]),
       ]);
       if (seq !== loadSeqRef.current) return;
       setTraeUsage(trae);
@@ -211,6 +214,7 @@ export default function UsageStatsPanel() {
       setBuddyAiUsage(buddyAi);
       setCustomUsage(custom);
       setQoderUsage(qoder);
+      setCodeartsUsage(codearts);
     } finally {
       if (seq === loadSeqRef.current) setLoading(false);
     }
@@ -232,9 +236,10 @@ export default function UsageStatsPanel() {
     if (effFilter === 'buddy') return buddyUsage;
     if (effFilter === 'buddy-ai') return buddyAiUsage;
     if (effFilter === 'qoder') return qoderUsage;
+    if (effFilter === 'codearts') return codeartsUsage;
     if (effFilter === 'custom') return customUsage;
-    return mergeBuckets(traeUsage, buddyUsage, buddyAiUsage, qoderUsage, customUsage);
-  }, [effFilter, traeUsage, buddyUsage, buddyAiUsage, qoderUsage, customUsage]);
+    return mergeBuckets(traeUsage, buddyUsage, buddyAiUsage, qoderUsage, codeartsUsage, customUsage);
+  }, [effFilter, traeUsage, buddyUsage, buddyAiUsage, qoderUsage, codeartsUsage, customUsage]);
 
   // ---- Custom 池会话明细（移植 main c2464e3 / issue #149 P2）：仅 effFilter==='custom' 时加载 ----
   const [sessData, setSessData] = useState<UsageSessionsResult | null>(null);
@@ -336,6 +341,10 @@ export default function UsageStatsPanel() {
         acc.prompt += d.prompt_tokens;
         acc.completion += d.completion_tokens;
         acc.cached += d.cached_tokens ?? 0;
+        // issue #251：get_session_usage 请求级回查对账值（独立维度，不与 cached 混算）
+        acc.reconciled += d.reconciled_cached_tokens ?? 0;
+        // 回查口径命中率分母（同一账单快照的 input 差值，与 reconciled 同源）
+        acc.reconciledInput += d.reconciled_input_tokens ?? 0;
         acc.weightedDuration += d.avg_duration_ms * d.total_requests;
         acc.ttfbSamples += d.ttfb_samples ?? 0;
         acc.weightedTtfb += (d.avg_ttfb_ms ?? 0) * (d.ttfb_samples ?? 0);
@@ -370,6 +379,8 @@ export default function UsageStatsPanel() {
         prompt: 0,
         completion: 0,
         cached: 0,
+        reconciled: 0,
+        reconciledInput: 0,
         weightedDuration: 0,
         ttfbSamples: 0,
         weightedTtfb: 0,
@@ -387,6 +398,11 @@ export default function UsageStatsPanel() {
       topModels,
       latencyModels,
       successRate: t.requests > 0 ? ((t.ok / t.requests) * 100).toFixed(1) : '—',
+      // 回查口径缓存命中率（issue #251：Δcache/Δinput 同源差值对；取不到保持 undefined）
+      reconciledHitRate:
+        t.reconciled > 0 && t.reconciledInput > 0
+          ? ((t.reconciled / t.reconciledInput) * 100).toFixed(1)
+          : undefined,
       avgDuration: t.requests > 0 ? Math.round(t.weightedDuration / t.requests) : 0,
       avgTtfb: t.ttfbSamples > 0 ? Math.round(t.weightedTtfb / t.ttfbSamples) : undefined,
       p95Ttfb: maxOptList(usage.map((d) => d.p95_ttfb_ms)),
@@ -403,7 +419,7 @@ export default function UsageStatsPanel() {
   const visibleFilters = (Object.keys(FILTER_LABELS) as PoolFilter[]).filter(
     (f) => f === 'all' || f === 'custom' || isPoolVisible(settings, f),
   );
-  const poolHintLabels = (['trae', 'buddy', 'buddy-ai', 'qoder'] as const)
+  const poolHintLabels = (['trae', 'buddy', 'buddy-ai', 'qoder', 'codearts'] as const)
     .filter((f) => isPoolVisible(settings, f))
     .map((f) => FILTER_LABELS[f]);
   const filterHint =
@@ -485,7 +501,11 @@ export default function UsageStatsPanel() {
             // Trae 池 2026-10-28 起上游 token_usage 事件显式下发 cached_tokens=0（账单侧
             // 正常计费，issue #169）；有缓存落库（cached_tokens>0 的历史数据或缓存正常的
             // 池）时展示转发口径缓存值辅助识别
-            (summary.cached > 0 ? ` / 缓存读取 ${fmtTokens(summary.cached)}` : '')
+            (summary.cached > 0 ? ` / 缓存读取 ${fmtTokens(summary.cached)}` : '') +
+            // issue #251：session 级账单差值对账值（独立维度；Trae 池 SSE 恒 0 时真实命中在此）
+            (summary.reconciled > 0 ? ` / 实时回查缓存 ${fmtTokens(summary.reconciled)}` : '') +
+            // 回查口径命中率（Δcache/Δinput 同源差值对；取不到不显示，不降级成 0%）
+            (summary.reconciledHitRate != null ? ` / 回查命中率 ${summary.reconciledHitRate}%` : '')
           }
         />
         <StatCard
