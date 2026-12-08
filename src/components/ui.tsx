@@ -148,7 +148,7 @@ export function Modal({
         </div>
         {/* 内容区独立滚动：长表单不再把 footer 顶出屏幕 */}
         <div
-          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain text-sm text-slate-600 dark:text-zinc-300 ${bodyClass ?? ''}`}
+          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3 text-sm text-slate-600 dark:text-zinc-300 ${bodyClass ?? ''}`}
         >
           {children}
         </div>
