@@ -136,7 +136,7 @@ export function Modal({
       <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={onClose} />
       {/* 卡片本身限高 + flex 列布局：header 与 footer 固定，仅内容区滚动 */}
       <div
-        className={`card relative z-10 flex max-h-[calc(100dvh-2rem)] w-full flex-col ${widthClass ?? (size === '2xl' ? 'max-w-[78rem]' : size === 'xl' ? 'max-w-4xl' : size === 'lg' ? 'max-w-2xl' : 'max-w-lg')} animate-fade-in p-5 shadow-xl`}
+        className={`card relative z-10 flex max-h-[calc(100dvh-2rem)] w-full flex-col overflow-hidden ${widthClass ?? (size === '2xl' ? 'max-w-[78rem]' : size === 'xl' ? 'max-w-4xl' : size === 'lg' ? 'max-w-2xl' : 'max-w-lg')} animate-fade-in p-5 shadow-xl`}
         role="dialog"
         aria-modal="true"
       >
@@ -148,7 +148,7 @@ export function Modal({
         </div>
         {/* 内容区独立滚动：长表单不再把 footer 顶出屏幕 */}
         <div
-          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain pb-3 text-sm text-slate-600 dark:text-zinc-300 ${bodyClass ?? ''}`}
+          className={`min-h-0 flex-1 overflow-y-auto overscroll-contain pb-16 text-sm text-slate-600 dark:text-zinc-300 ${bodyClass ?? ''}`}
         >
           {children}
         </div>
