@@ -291,17 +291,31 @@ html.dark a:focus-visible {
   /* select 选项文本再长也不撑宽 */
   select { max-width: 100%; }
 
-  /* 7) 弹窗内部纵向可滚，高度不超出视口 */
-  .fixed.inset-0.z-50 {
-    overflow-y: auto;
-    align-items: flex-start;
-    padding-top: 1rem;
+  /* 7) 弹窗：卡片限高(svh 避开 iOS 工具栏) + flex 内部滚动，footer 常驻可见。
+     不再让整卡滚动（那会破坏 header/footer 固定、导致保存按钮被挤出屏幕）。 */
+  [role="dialog"] {
+    max-height: calc(100svh - 2rem) !important;
+    overflow: hidden !important;
+    width: calc(100vw - 2rem) !important;
+    max-width: calc(100vw - 2rem) !important;
+    box-sizing: border-box;
   }
-  .fixed.inset-0.z-50 > .card,
-  .fixed.inset-0.z-50 .card.relative {
-    max-height: calc(100dvh - 2rem);
+  /* 弹窗内容区：内部滚动，touch 顺滑 */
+  [role="dialog"] > div.flex-1 {
+    min-height: 0;
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
   }
+  /* 弹窗内多列网格 → 单列，避免卡片被两列挤到横向溢出 */
+  [role="dialog"] .grid.grid-cols-2,
+  [role="dialog"] .grid[class*="grid-cols-"] {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  /* 弹窗内 nowrap 标签可换行，不撑宽 */
+  [role="dialog"] .whitespace-nowrap { white-space: normal !important; }
+  /* 弹窗内 shrink-0 允许收缩；长文本折行不溢出 */
+  [role="dialog"] .shrink-0 { min-width: 0; }
+  [role="dialog"] .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* 8) 平板区间取消 1280px 最小宽度（避免侧栏+空白横向拖动） */
   :root { --app-min-width: 100%; }
