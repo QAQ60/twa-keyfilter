@@ -147,7 +147,7 @@ html.dark a:focus-visible {
     @apply rounded-2xl border border-slate-200/70 bg-white shadow-soft transition-[box-shadow,transform] duration-200 dark:border-zinc-800 dark:bg-zinc-900/80;
   }
   .btn {
-    @apply inline-flex select-none items-center justify-center gap-2 whitespace-nowrap rounded-lg px-3 py-2 text-sm font-medium transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100;
+    @apply inline-flex select-none items-center justify-center gap-2 rounded-lg px-3 py-2 text-sm font-medium transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50 disabled:active:scale-100;
   }
   .btn-primary {
     @apply btn bg-zinc-900 text-white shadow-soft hover:bg-zinc-800 active:bg-black dark:bg-white dark:text-zinc-900 dark:hover:bg-zinc-200 dark:active:bg-white;
@@ -291,35 +291,17 @@ html.dark a:focus-visible {
   /* select 选项文本再长也不撑宽 */
   select { max-width: 100%; }
 
-  /* 7) 弹窗：卡片限高(svh 避开 iOS 工具栏) + flex 内部滚动，footer 常驻可见。
-     不再让整卡滚动（那会破坏 header/footer 固定、导致保存按钮被挤出屏幕）。 */
-  [role="dialog"] {
-    /* 兜底：老 iOS Safari 不支持 svh，用 vh 并留足地址栏+工具栏空间(8rem)，
-       否则整条声明被丢弃→弹窗无高度限制→保存按钮被挤出屏幕看不见 */
-    max-height: calc(100vh - 8rem) !important;
-    /* 新浏览器用 svh（工具栏展开时的稳定视口），更精确 */
-    max-height: calc(100svh - 2rem) !important;
-    overflow: hidden !important;
-    width: calc(100vw - 2rem) !important;
-    max-width: calc(100vw - 2rem) !important;
-    box-sizing: border-box;
-  }
-  /* 弹窗内容区：内部滚动，touch 顺滑 */
-  [role="dialog"] > div.flex-1 {
-    min-height: 0;
+  /* 7) 弹窗内部纵向可滚，高度不超出视口 */
+  .fixed.inset-0.z-50 {
     overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
+    align-items: flex-start;
+    padding-top: 1rem;
   }
-  /* 弹窗内多列网格 → 单列，避免卡片被两列挤到横向溢出 */
-  [role="dialog"] .grid.grid-cols-2,
-  [role="dialog"] .grid[class*="grid-cols-"] {
-    grid-template-columns: minmax(0, 1fr) !important;
+  .fixed.inset-0.z-50 > .card,
+  .fixed.inset-0.z-50 .card.relative {
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
   }
-  /* 弹窗内 nowrap 标签可换行，不撑宽 */
-  [role="dialog"] .whitespace-nowrap { white-space: normal !important; }
-  /* 弹窗内 shrink-0 允许收缩；长文本折行不溢出 */
-  [role="dialog"] .shrink-0 { min-width: 0; }
-  [role="dialog"] .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   /* 8) 平板区间取消 1280px 最小宽度（避免侧栏+空白横向拖动） */
   :root { --app-min-width: 100%; }
