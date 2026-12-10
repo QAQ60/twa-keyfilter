@@ -294,6 +294,10 @@ html.dark a:focus-visible {
   /* 7) 弹窗：卡片限高(svh 避开 iOS 工具栏) + flex 内部滚动，footer 常驻可见。
      不再让整卡滚动（那会破坏 header/footer 固定、导致保存按钮被挤出屏幕）。 */
   [role="dialog"] {
+    /* 兜底：老 iOS Safari 不支持 svh，用 vh 并留足地址栏+工具栏空间(8rem)，
+       否则整条声明被丢弃→弹窗无高度限制→保存按钮被挤出屏幕看不见 */
+    max-height: calc(100vh - 8rem) !important;
+    /* 新浏览器用 svh（工具栏展开时的稳定视口），更精确 */
     max-height: calc(100svh - 2rem) !important;
     overflow: hidden !important;
     width: calc(100vw - 2rem) !important;
