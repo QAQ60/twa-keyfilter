@@ -54,14 +54,15 @@ export default function ApiManagerModal() {
       {/* 头部常驻：网关常驻徽标 + 指标行（Tab 切换不消失，§5.2） */}
       <GatewayHeader />
 
-      {/* Tab 栏（突出显示：active 加底色 + 加重字重；按钮等高避免切换跳动） */}
-      <div className="mt-4 flex items-center gap-1 border-b border-slate-200 dark:border-zinc-700">
+      {/* Tab 栏（突出显示：active 加底色 + 加重字重；按钮等高避免切换跳动）
+          手机端横向可滚动，7 个 tab 不再撑破弹窗宽度导致说明文字被横向裁切 */}
+      <div className="mt-3 flex shrink-0 items-center gap-1 overflow-x-auto border-b border-slate-200 dark:border-zinc-700 sm:mt-4">
         {TABS.map((t) => (
           <button
             key={t.key}
             onClick={() => setTab(t.key)}
             className={cn(
-              '-mb-px rounded-t-md border-b-2 px-4 py-2 text-sm font-medium transition',
+              '-mb-px shrink-0 whitespace-nowrap rounded-t-md border-b-2 px-3 py-2 text-sm font-medium transition sm:px-4',
               tab === t.key
                 ? 'border-brand-500 bg-brand-50/80 font-semibold text-brand-600 dark:bg-brand-500/10 dark:text-brand-400'
                 : 'border-transparent text-slate-500 hover:bg-slate-50 hover:text-slate-700 dark:text-zinc-400 dark:hover:bg-zinc-800/60 dark:hover:text-zinc-200',
@@ -72,10 +73,12 @@ export default function ApiManagerModal() {
         ))}
       </div>
 
-      {/* Tab 内容（固定高度内部滚动，头部与 Tab 栏常驻；切换 Tab 高度不变，接口配置等长内容走内部滚动。
-          高度推导：内容区占 100vh-560px（用户校准值，较初版收紧 200px），
-          加上头部/Tab 栏/标题后整窗 ≈ 100vh-450px；矮屏由内部滚动兜底） */}
-      <div className="mt-3 h-[calc(100vh_-_560px)] min-h-[320px] overflow-y-auto pr-0.5">
+      {/* Tab 内容（头部与 Tab 栏常驻，内容区内部滚动。
+          手机端用 flex-1 + min-h-0 跟随 Modal 卡片高度（max-h 100dvh-2rem），
+          不再用 100vh-560px——手机 Safari 的 100vh 含地址栏会高估，减去 560 变负值，
+          被 min-h-[320px] 兜底后内容区只剩 320px，分组/标签和保存按钮全被挤出屏幕。
+          桌面端保留原固定高度校准值。 */}
+      <div className="mt-3 min-h-0 flex-1 overflow-y-auto overscroll-contain pr-0.5 sm:mt-3 sm:h-[calc(100vh_-_560px)] sm:min-h-[320px] sm:flex-none">
         {tab === 'overview' && <ResourceSummary />}
         {tab === 'config' && <InterfaceConfig />}
         {tab === 'keys' && (
