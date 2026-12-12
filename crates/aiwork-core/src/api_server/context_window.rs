@@ -136,6 +136,48 @@ fn max_mode_supported_for(data_dir: &Path, id: &str) -> bool {
     super::efforts::trae_max_mode_supported(id)
 }
 
+/// 对外暴露的支持性判定（批量命令用：先过滤再一次性写入，避免逐条写盘）
+pub fn max_mode_supported(data_dir: &Path, model: &str) -> bool {
+    let id = canonical_id(model);
+    if id.is_empty() {
+        return false;
+    }
+    max_mode_supported_for(data_dir, &id)
+}
+
+/// 批量开启：把一组模型一次性写入长上下文开关表（单次 kv_set，避免 N 次写盘）。
+///
+/// 与 `trae_set` 的差异：本函数**不做支持性校验**（调用方须先用
+/// `max_mode_supported` 过滤），只负责一次性落库。校验与写入分离是为了让
+/// 「一键全开」在 20+ 模型时仍只产生一次 KV 写入与一次缓存失效。
+/// 返回实际新写入的 canonical id（已开启的重复项不计入）。
+pub fn trae_enable_many(data_dir: &Path, models: &[String]) -> Result<Vec<String>, String> {
+    let mut ids: Vec<String> = Vec::new();
+    for m in models {
+        let id = canonical_id(m);
+        if id.is_empty() || id.len() > 200 {
+            continue;
+        }
+        ids.push(id);
+    }
+    let mut written: Vec<String> = Vec::new();
+    update_table(data_dir, TRAE_KV_KEY, |set: &mut BTreeSet<String>| {
+        for id in &ids {
+            if set.contains(id) {
+                continue;
+            }
+            if set.len() >= MAX_ENTRIES {
+                break;
+            }
+            if set.insert(id.clone()) {
+                written.push(id.clone());
+            }
+        }
+        Ok(!written.is_empty())
+    })?;
+    Ok(written)
+}
+
 /// 开启/关闭单模型长上下文；返回生效后的状态。
 /// 开启要求模型支持 Max Mode（官方同步数据优先、静态表兜底）；
 /// 关闭任何模型都允许（含已下架/表外/超长 ID 的残留条目）

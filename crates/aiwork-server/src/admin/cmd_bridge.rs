@@ -565,6 +565,9 @@ pub fn dispatch(admin: &AdminState, name: &str, args: Value) -> Result<Value, St
             let enabled = arg(&args, "enabled")?;
             api_server_cmd::trae_long_context_set(state, model, enabled).and_then(to_json)
         }
+        "trae_long_context_enable_all" => {
+            to_json(api_server_cmd::trae_long_context_enable_all(state))
+        }
         "qoder_context_length_list" => to_json(api_server_cmd::qoder_context_length_list(state)),
         "qoder_context_length_set" => {
             let model = arg(&args, "model")?;

@@ -71,6 +71,7 @@ import type {
   TagView,
   TraeExpiredEntsResult,
   TraeLongContextView,
+  TraeLongContextBulkView,
   TraeModelMeta,
   UnifiedModel,
   UsageDayView,
@@ -874,6 +875,9 @@ export const api = {
     // 返回生效状态；模型不支持长上下文时开启被拒绝
     traeLongContextSet: (model: string, enabled: boolean) =>
       invoke<boolean>('trae_long_context_set', { model, enabled }),
+    // 「一键全开」：目录内所有支持 Max Mode 的模型一次性开启；部分成功也落库
+    traeLongContextEnableAll: () =>
+      invoke<TraeLongContextBulkView>('trae_long_context_enable_all'),
     // Qoder 上下文长度（kv qoder_context_length，仅 Qoder 池；保存即对下一请求生效）
     qoderContextLengthList: () => invoke<QoderContextLengthView>('qoder_context_length_list'),
     // tokens 为 null/0 = 清除（恢复跟随上游）；返回生效值（清除 → null），越界整体拒绝

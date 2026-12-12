@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, Activity, Eraser, Save, Layers, Pencil, Download, ToggleLeft, Gauge, Copy } from 'lucide-react';
+import { RefreshCw, Activity, Eraser, Save, Layers, Pencil, Download, ToggleLeft, Gauge, Copy, Maximize2 } from 'lucide-react';
 import {
   BarChart,
   Bar,
@@ -118,6 +118,8 @@ export default function ApiService() {
   // 已开启模型的 canonical id 集合；null = 未加载（开关禁用，避免基于空表误操作）
   const [longCtx, setLongCtx] = useState<Set<string> | null>(null);
   const [savingLongCtx, setSavingLongCtx] = useState<string | null>(null);
+  // 「一键全开」在途标记（独立于单条 savingLongCtx，避免整表复选框被误禁用）
+  const [enablingAllLongCtx, setEnablingAllLongCtx] = useState(false);
   // 在途镜像 ref（审查修复）：loadModels 的整表回填不得回退在途 toggle 的函数式回填
   // ——state 闭包值在 useCallback 中恒为挂载时旧值，守卫须读 ref 实时值
   const savingLongCtxRef = useRef<string | null>(null);
@@ -414,6 +416,39 @@ export default function ApiService() {
     } finally {
       setSavingLongCtx(null);
       savingLongCtxRef.current = null;
+    }
+  };
+
+  // ---- 一键全开长上下文：目录内所有支持 Max Mode 的模型一次开启 ----
+  // 后端逐条调用 trae_set（官方同步数据优先判定），部分失败不中断整批；
+  // 完成后重拉整表回填，并提示成功/被拒条数
+  const enableAllLongCtx = async () => {
+    setEnablingAllLongCtx(true);
+    try {
+      const r = await api.apiServer.traeLongContextEnableAll();
+      const seq = ++longCtxSeq.current;
+      void api.apiServer
+        .traeLongContextList()
+        .then((lc) => {
+          if (seq === longCtxSeq.current && !savingLongCtxRef.current)
+            setLongCtx(new Set(lc.enabled));
+        })
+        .catch(() => {});
+      if (r.failed.length === 0) {
+        toast('success', `已开启 ${r.enabled.length} 个模型的长上下文`);
+      } else {
+        toast(
+          'error',
+          `已开启 ${r.enabled.length} 个，${r.failed.length} 个被拒：${r.failed
+            .slice(0, 3)
+            .map((f) => f.model)
+            .join('、')}${r.failed.length > 3 ? ' 等' : ''}`,
+        );
+      }
+    } catch (e) {
+      toast('error', `批量开启失败：${String(e)}`);
+    } finally {
+      setEnablingAllLongCtx(false);
     }
   };
 
@@ -1124,6 +1159,15 @@ export default function ApiService() {
               <span className="text-xs text-slate-400">{models.length} 个模型</span>
             </div>
             <div className="flex items-center gap-2">
+              <button
+                className="btn-outline flex items-center gap-1 text-xs"
+                onClick={() => void enableAllLongCtx()}
+                disabled={enablingAllLongCtx || savingLongCtx !== null || longCtx === null}
+                title="把所有支持 Max Mode 的模型一次性开启长上下文（1M 档）；已开启的重复执行无副作用"
+              >
+                <Maximize2 size={13} className={enablingAllLongCtx ? 'animate-pulse' : ''} />
+                {enablingAllLongCtx ? '开启中…' : '一键全开长上下文'}
+              </button>
               <button
                 className="btn-outline flex items-center gap-1 text-xs"
                 onClick={() => void syncModels()}

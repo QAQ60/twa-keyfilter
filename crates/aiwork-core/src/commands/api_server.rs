@@ -1753,6 +1753,59 @@ pub fn trae_long_context_set(state: &AppState, model: String, enabled: bool) -> 
     crate::api_server::context_window::trae_set(&state.data_dir, &model, enabled)
 }
 
+/// 批量开关结果：生效列表 + 被拒条目（模型名 + 原因）
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TraeLongContextBulkView {
+    pub enabled: Vec<String>,
+    pub failed: Vec<TraeLongContextBulkFailure>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TraeLongContextBulkFailure {
+    pub model: String,
+    pub error: String,
+}
+
+/// 「一键全开」：把当前目录里**所有支持 Max Mode 的模型**一次性开启长上下文。
+///
+/// 判定口径与单条开启完全一致（`context_window::trae_set` 内部走官方同步数据
+/// 优先 + 静态表兜底），因此不会把不支持 Max Mode 的模型（Doubao-Seed-2.1-Turbo
+/// / Seed-Code 等 `max == dev` 条目）错误写入开关表。
+///
+/// 返回结构区分「成功生效」与「被拒」两类：单条失败不中断整批（部分成功也要
+/// 落库），被拒条目带回前端展示原因，避免用户不知道哪些没开成。
+pub fn trae_long_context_enable_all(state: &AppState) -> TraeLongContextBulkView {
+    let dir = &state.data_dir;
+    let models = crate::api_server::models_sync::load_models(dir);
+    let mut candidates: Vec<String> = Vec::new();
+    let mut failed: Vec<TraeLongContextBulkFailure> = Vec::new();
+    for m in &models {
+        // 候选：官方目录声明 max > dev（= 支持 Max Mode）
+        let declared = m
+            .context_length_max
+            .map_or(false, |max| m.context_length.map_or(false, |dev| max > dev));
+        // 再经统一判定收口（官方同步数据优先 + 静态表兜底），与单条开启口径一致，
+        // 防止把「目录 max>dev 但判定表未收录」的条目盲目写入
+        if !declared || !crate::api_server::context_window::max_mode_supported(dir, &m.id) {
+            continue;
+        }
+        candidates.push(m.id.clone());
+    }
+    // 一次 kv_set 批量落库（避免 20+ 次写盘与缓存失效）
+    let enabled = match crate::api_server::context_window::trae_enable_many(dir, &candidates) {
+        Ok(v) => v,
+        Err(e) => {
+            failed.push(TraeLongContextBulkFailure {
+                model: "*".into(),
+                error: e,
+            });
+            Vec::new()
+        }
+    };
+    TraeLongContextBulkView { enabled, failed }
+}
+
+
 /// Qoder 上下文长度单条（管理面列表行）
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct QoderContextLengthItem {

@@ -644,6 +644,15 @@ export interface TraeLongContextView {
   enabled: string[];
 }
 
+/** 「一键全开」结果（trae_long_context_enable_all）：把目录内所有支持 Max Mode
+ *  的模型一次性开启。failed 为被拒条目及原因（部分成功仍会落库） */
+export interface TraeLongContextBulkView {
+  /** 本次成功开启的模型（canonical_id） */
+  enabled: string[];
+  /** 被拒条目 */
+  failed: { model: string; error: string }[];
+}
+
 /** Qoder 上下文长度（kv qoder_context_length；qoder_context_length_list）。仅 Qoder 池生效，
  *  请求体下发 parameters.context_length；未列出的模型 = 跟随上游（不下发字段） */
 export interface QoderContextLengthView {
