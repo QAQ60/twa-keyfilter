@@ -470,7 +470,15 @@ export default function Accounts() {
         onDelete={() => setBatchDeleteOpen(true)}
       />
 
-      <div className="card overflow-hidden" role="region" aria-label="Trae 账号列表" tabIndex={0}>
+      {/* 横向滚动容器：显式 overflow-x-auto（不依赖 :has()，老 iOS Safari 兼容），
+          表格 min-w-[980px] 保证 12 列不被压缩，手机上可左右滑动到「操作」列 */}
+      <div
+        className="card overflow-x-auto"
+        role="region"
+        aria-label="Trae 账号列表"
+        tabIndex={0}
+        style={{ WebkitOverflowScrolling: 'touch' }}
+      >
         {filtered.length === 0 ? (
           <div className="p-6">
             <EmptyState
@@ -480,7 +488,7 @@ export default function Accounts() {
             />
           </div>
         ) : (
-          <table className="w-full text-sm">
+          <table className="w-full min-w-[980px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
                 <th scope="col" className="px-4 py-2 text-left">
@@ -519,8 +527,16 @@ export default function Accounts() {
                       />
                     </td>
                     <td className="px-4 py-3">
+                      {/* 账号名即备注名：点击直接编辑（手机上最左侧可见，无需滑到操作列） */}
                       <div className="flex items-center gap-1.5">
-                        <span className="font-medium">{a.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setEditTarget(a)}
+                          title="点击修改备注名"
+                          className="font-medium text-left hover:underline decoration-dotted underline-offset-2"
+                        >
+                          {a.name}
+                        </button>
                         <PayIdentityBadge
                           identity={a.pay_identity}
                           expire={a.membership_expire}
