@@ -2329,6 +2329,7 @@ mod tests {
             refresh_token_fails: 0,
             refresh_token_invalid: false,
             auth_saved_at: None,
+            official_name: None,
         }
     }
 

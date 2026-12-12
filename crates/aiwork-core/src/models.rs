@@ -84,6 +84,15 @@ pub struct RawAccount {
     /// 凭证最近一次落盘时间（OAuth 登录/导入/刷新成功时更新，仅展示用途）
     #[serde(default)]
     pub auth_saved_at: Option<String>,
+    /// 最后一次从官方 GetUserInfo 同步到的昵称（`ScreenName` 字段）。
+    ///
+    /// 用途：`name` 是本地备注名（用户可手动改，也用于日常展示），本字段记录
+    /// **官方原名**，用于判断「用户是否在官方客户端改过名」。同步逻辑只在
+    /// `name == 上次同步的官方名`（说明用户没手动改过本地备注）时才用新官方名
+    /// 覆盖 `name`——避免把用户自定义备注冲掉。
+    /// `None` = 从未同步过（旧数据/手动粘贴 JWT 添加），此时同步直接覆盖 name。
+    #[serde(default)]
+    pub official_name: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]

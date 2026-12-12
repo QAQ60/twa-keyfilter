@@ -882,6 +882,7 @@ mod tests {
                     refresh_token_fails: 0,
                     refresh_token_invalid: false,
                     auth_saved_at: None,
+                    official_name: None,
                 },
                 // 无 uid 的账号不占位（vault 无法按 uid 键存储）
                 RawAccount {
@@ -896,6 +897,7 @@ mod tests {
                     refresh_token_fails: 0,
                     refresh_token_invalid: false,
                     auth_saved_at: None,
+                    official_name: None,
                 },
             ],
         };

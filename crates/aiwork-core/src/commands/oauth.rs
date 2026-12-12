@@ -1684,8 +1684,13 @@ fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
         .unwrap_or("")
         .to_string();
 
+    // 官方 GetUserInfo 的昵称字段是 **ScreenName**（首字母大写驼峰，2026-12-12
+    // 实测：`{"Result":{"ScreenName":"包子",...}}`）。此前只查 name/user_name/
+    // userName 三种小写形态，全部落空 → 读不到官方昵称，用户改名后无法同步。
+    // 保留原有键作为兜底（其他上游/版本可能用不同命名）。
     let user_name = data
-        .get("name")
+        .get("ScreenName")
+        .or_else(|| data.get("name"))
         .or_else(|| data.get("user_name"))
         .or_else(|| data.get("userName"))
         .or_else(|| data.get("nickname"))
@@ -1700,6 +1705,54 @@ fn get_user_info(access_token: &str) -> Result<UserInfo, String> {
         user_name,
         fusion,
     })
+}
+
+/// 查询账号的**官方昵称**（`GetUserInfo.ScreenName`）；失败返回 Err（调用方按需忽略）。
+///
+/// 单独暴露给「刷新账号信息」使用：刷新积分的 `refresh_remaining_credits_impl`
+/// 逻辑独立于昵称，不应耦合；昵称同步走本函数。空昵称视为失败（避免用空串覆盖）。
+pub fn fetch_official_nickname(jwt: &str) -> Result<String, String> {
+    let info = get_user_info(jwt)?;
+    if info.user_name.trim().is_empty() {
+        return Err("官方未返回昵称（ScreenName 为空）".into());
+    }
+    Ok(info.user_name.trim().to_string())
+}
+
+/// 把官方昵称同步到本地账号名，返回最终生效的展示名。
+///
+/// 覆盖策略（避免冲掉用户手写备注）：
+/// - `official_name == None`（从未同步过，如手动粘贴 JWT 添加）→ 直接覆盖 name
+/// - `name == official_name`（上次同步后没手动改过）→ 跟随官方更新
+/// - 否则（用户手动改过备注，name 与官方名不一致）→ **保留用户备注名**，只更新
+///   `official_name` 记录，便于日后判断变化
+///
+/// 无论哪种分支都会更新 `official_name`，保证下次判断基准正确。
+pub fn sync_official_nickname(acc: &mut crate::models::RawAccount, new_official: &str) -> Option<String> {
+    let new_name = new_official.trim();
+    if new_name.is_empty() {
+        return None;
+    }
+    let prev_official = acc.official_name.clone();
+    let user_renamed_locally = match &prev_official {
+        Some(p) => acc.name != *p, // 上次的官方名 ≠ 当前名 → 用户手动改过
+        None => false,             // 没同步过 → 视为未手改，允许覆盖
+    };
+    let mut changed = false;
+    if !user_renamed_locally && acc.name != new_name {
+        acc.name = new_name.to_string();
+        changed = true;
+    }
+    if prev_official.as_deref() != Some(new_name) {
+        acc.official_name = Some(new_name.to_string());
+        changed = true;
+    }
+    if changed {
+        acc.updated_at = Some(fs_utils::now_iso());
+        Some(acc.name.clone())
+    } else {
+        None
+    }
 }
 
 /// 登录 URL 设备品牌参数（x_device_brand，对齐真实客户端 telemetry 命名）：
@@ -2190,6 +2243,8 @@ pub fn oauth_login(
             refresh_token_invalid: false,
             // 凭证最近落盘时间（F-78 批次 3 收尾，对齐 Buddy auth_saved_at）
             auth_saved_at: Some(fs_utils::now_iso()),
+            // 新增账号尚无官方名记录（下次同步/登录时回填）
+            official_name: None,
         });
         crate::vault::save_accounts(state, &mut accounts)?;
 

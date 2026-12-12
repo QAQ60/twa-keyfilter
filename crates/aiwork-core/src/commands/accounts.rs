@@ -409,6 +409,8 @@ pub fn accounts_import(
             refresh_token_fails: 0,
             refresh_token_invalid: false,
             auth_saved_at: Some(fs_utils::now_iso()),
+            // 新增账号尚无官方名记录（下次同步/登录时回填）
+            official_name: None,
         });
         report.added += 1;
     }
@@ -616,6 +618,8 @@ pub fn account_add_manual(
         refresh_token_fails: 0,
         refresh_token_invalid: false,
         auth_saved_at: Some(fs_utils::now_iso()),
+        // 新增账号尚无官方名记录（下次同步/登录时回填）
+        official_name: None,
     });
     crate::vault::save_accounts(state, &mut accounts)?;
     if let Some(g) = group_id {
@@ -1249,7 +1253,8 @@ pub fn refresh_remaining_credits(state: &AppState) -> Result<usize, String> {
 /// 逐账号查询积分包 → 回写 remaining_credits.json → 按 CycleStartTime 归日口径
 /// 重算 credits_daily.json 快照（今日 earned + API 可见历史修正）。
 pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String> {
-    let accounts = crate::vault::load_accounts(state);
+    // mut：循环内按 &accounts 只读遍历，循环结束后需回写官方昵称（见函数末）
+    let mut accounts = crate::vault::load_accounts(state);
     let mut rc: RemainingCreditsFile = crate::store::docs::remaining_credits_load(&crate::store::db(&state.data_dir));
     let cd: AccountCooldownsFile = crate::store::docs::account_cooldowns_load(&crate::store::db(&state.data_dir));
     let mut ok_count = 0usize;
@@ -1267,6 +1272,9 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
     let mut synced_uids: std::collections::BTreeSet<String> = Default::default();
     // 本轮实际尝试过的全部 uid（含失败）：今日快照据此清掉已移除账号的残留明细
     let mut attempted_uids: std::collections::BTreeSet<String> = Default::default();
+    // 官方昵称同步收集（uid → 官方 ScreenName）：循环内只查询不写入（`&accounts`
+    // 为只读借用），循环结束后与积分一并落库
+    let mut nicknames: Vec<(String, String)> = Vec::new();
     for a in &accounts.accounts {
         let uid = a
             .user_id
@@ -1321,6 +1329,10 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
                 }
                 ok_count += 1;
                 synced_uids.insert(uid.clone());
+                // 官方昵称同步（顺带查询，失败静默忽略——昵称拿不到不影响积分刷新）
+                if let Ok(nick) = crate::commands::oauth::fetch_official_nickname(&a.jwt) {
+                    nicknames.push((uid.clone(), nick));
+                }
                 // 自动解冻：有积分 + 冷却类型非 SessionDead → 清除
                 if stats.total > 0.0 {
                     let thaw = cd.cooldowns.get(&uid).and_then(|e| {
@@ -1383,6 +1395,27 @@ pub fn refresh_remaining_credits_impl(state: &AppState) -> Result<usize, String>
         cd_latest.updated_at = Some(fs_utils::now_iso());
         crate::store::docs::account_cooldowns_save(&crate::store::db(&state.data_dir), &cd_latest)?;
     }
+
+    // 官方昵称回写（2026-12-12）：用户在官方客户端改名后，刷新即可同步到本地。
+    // 覆盖策略见 oauth::sync_official_nickname —— 用户手动改过的本地备注名不会被冲掉。
+    if !nicknames.is_empty() {
+        let mut changed_any = false;
+        for (uid, nick) in &nicknames {
+            if let Some(acc) = accounts
+                .accounts
+                .iter_mut()
+                .find(|x| x.user_id.as_deref() == Some(uid.as_str()))
+            {
+                if crate::commands::oauth::sync_official_nickname(acc, nick).is_some() {
+                    changed_any = true;
+                }
+            }
+        }
+        if changed_any {
+            crate::vault::save_accounts(state, &mut accounts)?;
+        }
+    }
+
     Ok(ok_count)
 }
 
@@ -2604,6 +2637,7 @@ mod tests {
             refresh_token_fails: 0,
             refresh_token_invalid: false,
             auth_saved_at: None,
+            official_name: None,
         };
         let mut f = AccountsFile {
             accounts: vec![mk("a1", "u1"), mk("a2", "u2"), mk("a3", "u3")],
