@@ -23,7 +23,7 @@ export function TagChips({
       <button
         type="button"
         onClick={onEdit}
-        className="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-zinc-300"
+        className="whitespace-nowrap text-xs text-slate-400 hover:text-slate-600 dark:hover:text-zinc-300"
         title="编辑标签"
       >
         + 标签

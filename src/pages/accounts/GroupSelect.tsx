@@ -13,7 +13,9 @@ export function GroupSelect({
     <select
       value={value ?? ''}
       onChange={(e) => onChange(e.target.value || null)}
-      className="input !py-1 !text-xs w-32"
+      // w-32(128px) 在窄屏会被表格压缩到 43px，「未分组」被裁成「未分」；
+      // 改用 min-w 保证下拉框有足够宽度显示完整分组名（2026-12-12 手机端反馈）
+      className="input min-w-[7rem] !py-1 !text-xs"
     >
       <option value="">未分组</option>
       {groups.map((g) => (

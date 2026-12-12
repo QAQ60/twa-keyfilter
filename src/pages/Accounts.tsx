@@ -470,8 +470,10 @@ export default function Accounts() {
         onDelete={() => setBatchDeleteOpen(true)}
       />
 
-      {/* 横向滚动容器：显式 overflow-x-auto（不依赖 :has()，老 iOS Safari 兼容），
-          表格 min-w-[980px] 保证 12 列不被压缩，手机上可左右滑动到「操作」列 */}
+      {/* 横向滚动容器：显式 overflow-x-auto（不依赖 :has()，老 iOS Safari 兼容）。
+          表格 min-w-[1280px] = 各列 min-w 合计（1262px）+ 余量，保证 12 列都不被压缩：
+          分组下拉能完整显示「未分组」、标签列不竖排、JWT/积分列不被裁切。
+          手机上左右滑动即可看全，滑到最右是「操作」列（编辑/删除）。 */}
       <div
         className="card overflow-x-auto"
         role="region"
@@ -488,7 +490,7 @@ export default function Accounts() {
             />
           </div>
         ) : (
-          <table className="w-full min-w-[980px] text-sm">
+          <table className="w-full min-w-[1280px] text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
               <tr>
                 <th scope="col" className="px-4 py-2 text-left">
@@ -500,17 +502,17 @@ export default function Accounts() {
                     className="h-4 w-4 cursor-pointer"
                   />
                 </th>
-                <th scope="col" className="px-4 py-2 text-left">账号</th>
-                <th scope="col" className="px-4 py-2 text-left">分组</th>
-                <th scope="col" className="px-4 py-2 text-left">标签</th>
+                <th scope="col" className="min-w-[150px] whitespace-nowrap px-4 py-2 text-left">账号</th>
+                <th scope="col" className="min-w-[110px] whitespace-nowrap px-4 py-2 text-left">分组</th>
+                <th scope="col" className="min-w-[100px] whitespace-nowrap px-4 py-2 text-left">标签</th>
                 <th scope="col" className="px-4 py-2 text-left">JWT</th>
-                <th scope="col" className="px-4 py-2 text-left">设备 ID</th>
-                <th scope="col" className="px-4 py-2 text-left">今日</th>
-                <th scope="col" className="px-4 py-2 text-left">冷却</th>
-                <th scope="col" className="px-4 py-2 text-right">可用积分</th>
-                <th scope="col" className="px-4 py-2 text-left">积分过期</th>
-                <th scope="col" className="px-4 py-2 text-right">今日新增积分</th>
-                <th scope="col" className="px-4 py-2 text-right">操作</th>
+                <th scope="col" className="min-w-[110px] whitespace-nowrap px-4 py-2 text-left">设备 ID</th>
+                <th scope="col" className="min-w-[70px] whitespace-nowrap px-4 py-2 text-left">今日</th>
+                <th scope="col" className="min-w-[70px] whitespace-nowrap px-4 py-2 text-left">冷却</th>
+                <th scope="col" className="min-w-[100px] whitespace-nowrap px-4 py-2 text-right">可用积分</th>
+                <th scope="col" className="min-w-[90px] whitespace-nowrap px-4 py-2 text-left">积分过期</th>
+                <th scope="col" className="min-w-[110px] whitespace-nowrap px-4 py-2 text-right">今日新增积分</th>
+                <th scope="col" className="min-w-[160px] whitespace-nowrap px-4 py-2 text-right">操作</th>
               </tr>
             </thead>
             <tbody>
