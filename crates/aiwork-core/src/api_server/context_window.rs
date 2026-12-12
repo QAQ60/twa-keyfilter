@@ -118,14 +118,32 @@ pub fn trae_list(data_dir: &Path) -> BTreeSet<String> {
     load_table(data_dir, TRAE_KV_KEY)
 }
 
+/// Max Mode 支持判定：**官方同步数据优先**，静态表兜底。
+///
+/// 历史缺陷：原先只查 `efforts::TRAE_MAX_MODE_REF` 静态表（12 条固定名单），
+/// 官方新上架模型（glm-5.4 / minimax-m4 / kimi-k3.1-pro / mimo-v2.6 / qwen4-max
+/// 等）虽已同步进库且 `context_length_max > dev`（即官方声明支持 Max Mode），
+/// 却被静态表判为「不支持长上下文」而拒绝开启 → 用户看到上下文永远停在 200k，
+/// 与「同步官方」的预期不符（2026-12-12 用户反馈实证：20 个支持 Max Mode 的
+/// 模型里只有 7 个能开启，13 个被拒）。
+///
+/// 现改为：动态表命中「支持」即通过（官方 `max > dev` 实证）；动态表未收录
+/// 或判定为不支持时，回退静态表（覆盖离线/未同步的历史条目）。
+fn max_mode_supported_for(data_dir: &Path, id: &str) -> bool {
+    if super::routes::trae_max_mode_map(data_dir).get(id).copied().unwrap_or(false) {
+        return true;
+    }
+    super::efforts::trae_max_mode_supported(id)
+}
+
 /// 开启/关闭单模型长上下文；返回生效后的状态。
-/// 开启要求模型在 Max Mode 支持表内（表外开启无法执行，整体拒绝不落库）；
+/// 开启要求模型支持 Max Mode（官方同步数据优先、静态表兜底）；
 /// 关闭任何模型都允许（含已下架/表外/超长 ID 的残留条目）
 pub fn trae_set(data_dir: &Path, model: &str, enabled: bool) -> Result<bool, String> {
     let id = non_empty_id(model)?;
     if enabled {
         check_id_len(&id)?;
-        if !super::efforts::trae_max_mode_supported(&id) {
+        if !max_mode_supported_for(data_dir, &id) {
             return Err(format!("模型 {id} 不支持长上下文"));
         }
     }
