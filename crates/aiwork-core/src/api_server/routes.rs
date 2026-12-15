@@ -3580,7 +3580,8 @@ async fn run_trae_aggregate_inner(
                                             code,
                                             safe_slice(&msg, 300)
                                         );
-                                        send_trae_pseudo_error_frame(&tx, proto, 400, &fatal_msg);
+                                        let safe_fatal = client_safe_upstream_msg(&fatal_msg);
+                                        send_trae_pseudo_error_frame(&tx, proto, 400, &safe_fatal);
                                     }
                                     return Err(AggregateFail::Upstream(
                                         400,
@@ -4330,6 +4331,17 @@ fn make_upstream_request(
 /// 空 message 兜底（issue #71）：上游错误体可能提取不到 message（如本地代理
 /// 劫持 127.0.0.1 回环流量后返回的空体），透传空串会让客户端只看到
 /// {"message":""}，缺乏诊断价值；统一回填含状态码的提示文案
+/// 客户端错误脱敏：上游原始报文（code/msg）只留服务端日志，不回给客户端。
+/// 匹配 `upstream code=… msg=…` 与 `uid=… code=… msg=…` 两类内部拼接串。
+fn client_safe_upstream_msg(msg: &str) -> Cow<'_, str> {
+    let trimmed = msg.trim_start();
+    if trimmed.starts_with("upstream code=") || (trimmed.starts_with("uid=") && trimmed.contains(" msg=")) {
+        Cow::Owned("上游请求失败：请检查模型名与请求参数；详细错误已记录在服务端日志".to_string())
+    } else {
+        Cow::Borrowed(msg)
+    }
+}
+
 pub(crate) fn msg_or_fallback(msg: &str, status: u16) -> Cow<'_, str> {
     if !msg.trim().is_empty() {
         return Cow::Borrowed(msg);
@@ -4356,7 +4368,8 @@ pub(crate) fn stream_msg_or_fallback(msg: &str, code: i64) -> Cow<'_, str> {
 
 /// OpenAI 错误响应格式（wb_route 复用）
 pub(crate) fn openai_error(status: StatusCode, code: &str, msg: &str) -> Response {
-    let msg = msg_or_fallback(msg, status.as_u16());
+    let fallback = msg_or_fallback(msg, status.as_u16());
+    let msg = client_safe_upstream_msg(&fallback);
     let body = json!({
         "error": {
             "message": msg,
@@ -4378,7 +4391,8 @@ pub(crate) fn openai_error(status: StatusCode, code: &str, msg: &str) -> Respons
 
 /// Anthropic 错误响应格式：{"type":"error","error":{"type","message"}}（wb_route 复用）
 pub(crate) fn anthropic_error(status: StatusCode, err_type: &str, msg: &str) -> Response {
-    let msg = msg_or_fallback(msg, status.as_u16());
+    let fallback = msg_or_fallback(msg, status.as_u16());
+    let msg = client_safe_upstream_msg(&fallback);
     let body = json!({
         "type": "error",
         "error": {
@@ -4413,7 +4427,8 @@ pub(crate) fn send_stream_error_full(
 ) {
     // 空 message 兜底（issue #71）：字符串业务码无数字语义，仅用于空 message
     // 的等级兜底（耗尽出口文案由 exhaust_message 构造、恒非空，不触达此兜底）
-    let msg = stream_msg_or_fallback(msg, code.as_i64().unwrap_or(0));
+    let fallback = stream_msg_or_fallback(msg, code.as_i64().unwrap_or(0));
+    let msg = client_safe_upstream_msg(&fallback);
     match proto {
         Protocol::Anthropic => {
             let err = json!({"type":"error","error":{"type":"api_error","message":msg}});
@@ -4576,6 +4591,17 @@ mod tests {
             "upstream code=6004 msg=限额"
         );
         assert_eq!(msg_or_fallback("  x  ", 500), "  x  ");
+    }
+
+    #[test]
+    fn client_safe_upstream_msg_hides_raw_upstream_details() {
+        let leaked = "upstream code=4001 msg=We're sorry, the param is invalid.";
+        let safe = client_safe_upstream_msg(leaked);
+        assert!(!safe.contains("4001"));
+        assert!(!safe.contains("We're sorry"));
+        assert!(safe.contains("请检查模型名"));
+        let ok = client_safe_upstream_msg("模型不存在");
+        assert_eq!(ok, "模型不存在");
     }
 
     #[test]
