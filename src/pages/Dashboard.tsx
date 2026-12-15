@@ -11,7 +11,7 @@ import {
   LabelList,
   Legend,
 } from 'recharts';
-import { RefreshCw, CheckCircle2, Circle, ChevronRight, Loader2 } from 'lucide-react';
+import { RefreshCw, CheckCircle2, Circle, ChevronRight, Loader2, AlertTriangle, Clock } from 'lucide-react';
 import PageHeader from '../components/PageHeader';
 import { StatCard, Badge } from '../components/ui';
 import { useAppStore } from '../store';
@@ -150,6 +150,71 @@ export default function Dashboard() {
   ).length;
   const alertCount = warned + creditWarned;
 
+  // 借鉴上游 qoder-trae-workbuddy-switch 的「待办提醒」：把需要处理的异常从数字下钻成可点条目。
+  // jwt_exp_hours <= 0 视为已过期；checked_today === null 表示未取到签到态，不冒充「未签到」。
+  type PendingItem = {
+    key: string;
+    title: string;
+    hint: string;
+    tone: 'red' | 'amber';
+    action?: { label: string; view?: ViewKey; run?: () => void };
+  };
+  const [pendingCheckinBusy, setPendingCheckinBusy] = useState(false);
+  const runPendingCheckin = async () => {
+    if (pendingCheckinBusy) return;
+    setPendingCheckinBusy(true);
+    try {
+      await api.checkin.start({ scope: 'all', skip_checked_in: true, skip_expired: true });
+      await useAppStore.getState().refreshAccounts();
+      toast('success', '签到已提交');
+    } catch (e) {
+      toast('error', `签到提交失败：${String(e)}`);
+    } finally {
+      setPendingCheckinBusy(false);
+    }
+  };
+  const pending: PendingItem[] = [];
+  const needRelogin = accounts.filter(
+    (a) => a.refresh_token_invalid === true || (a.jwt_exp_hours !== null && a.jwt_exp_hours <= 0),
+  );
+  if (needRelogin.length) {
+    pending.push({
+      key: 'relogin',
+      title: `${needRelogin.length} 个账号需要重新登录`,
+      hint: '登录态已失效或凭据已过期，网关选到该账号会失败。',
+      tone: 'red',
+      action: { label: '去处理', view: 'accounts' },
+    });
+  }
+  const notChecked = accounts.filter((a) => a.checked_today === false && !needRelogin.includes(a));
+  if (notChecked.length) {
+    pending.push({
+      key: 'not-checked',
+      title: `${notChecked.length} 个账号今日未签到`,
+      hint: '一键提交签到，已签账号会自动跳过。',
+      tone: 'amber',
+      action: { label: pendingCheckinBusy ? '签到中…' : '一键签到', run: () => void runPendingCheckin() },
+    });
+  }
+  if (warned > 0) {
+    pending.push({
+      key: 'jwt-expiring',
+      title: `${warned} 个账号 JWT 24 小时内到期`,
+      hint: '自动续期会尝试换新；若 refresh_token 已失效需手动重新登录。',
+      tone: 'amber',
+      action: { label: '查看账号', view: 'accounts' },
+    });
+  }
+  if (creditWarned > 0) {
+    pending.push({
+      key: 'credits-expiring',
+      title: `${creditWarned} 个账号积分 7 日内到期`,
+      hint: '到期后积分包可能作废，建议优先使用或签到补充。',
+      tone: 'amber',
+      action: { label: '查看积分', view: 'credits' },
+    });
+  }
+
   // 配置导航（步骤完成态实时判定，对齐 Buddy/Qoder 概述）
   const steps: Step[] = [
     {
@@ -204,6 +269,46 @@ export default function Dashboard() {
           tone={alertCount > 0 ? 'red' : 'slate'}
         />
       </div>
+
+      {/* 待办提醒（借鉴上游 OverviewPage）：数字告警下钻成可点条目 */}
+      {pending.length > 0 && (
+        <div className="mt-5 card p-5">
+          <div className="mb-3 flex items-center justify-between gap-2">
+            <h3 className="font-medium">待办提醒</h3>
+            <span className="text-xs text-slate-400">共 {pending.length} 项</span>
+          </div>
+          <div className="space-y-2">
+            {pending.map((p) => (
+              <div
+                key={p.key}
+                className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-slate-200 px-3 py-2 dark:border-zinc-700"
+              >
+                {p.tone === 'red' ? (
+                  <AlertTriangle size={16} className="shrink-0 text-rose-500" />
+                ) : (
+                  <Clock size={16} className="shrink-0 text-amber-500" />
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium">{p.title}</div>
+                  <div className="text-xs text-slate-400">{p.hint}</div>
+                </div>
+                {p.action && (
+                  <button
+                    className="btn-outline !px-2.5 !py-1 text-xs"
+                    disabled={p.key === 'not-checked' && pendingCheckinBusy}
+                    onClick={() => {
+                      if (p.action?.view) setView(p.action.view);
+                      else p.action?.run?.();
+                    }}
+                  >
+                    {p.action.label}
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* 近 30 天签到结果趋势（无数据显示空态，T8） */}
       <div className="mt-5 card p-5">
