@@ -421,21 +421,22 @@ export default function ExpiryTab({
             <h3 className="font-medium">账号积分明细</h3>
             <span className="text-xs text-slate-400">按可用积分降序 · {rows.length} 个账号</span>
           </div>
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
-              <tr>
-                <th className="px-4 py-2 text-left">平台</th>
-                <th className="px-4 py-2 text-left">账号</th>
-                <th className="px-4 py-2 text-right">可用积分</th>
-                <th className="px-4 py-2 text-right" title="Trae = 积分包 + 会员包计数；Buddy/Qoder = 剩余 > 0 的包数；CodeArts = 订购套餐 + 活动福利（剩余 > 0，与 KPI 口径一致）">
-                  积分包
-                </th>
-                <th className="px-4 py-2 text-right">最近到期</th>
-                <th className="px-4 py-2 text-left">状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[680px] text-sm">
+              <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
+                <tr>
+                  <th className="whitespace-nowrap px-4 py-2 text-left">平台</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-left">账号</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-right">可用积分</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-right" title="Trae = 积分包 + 会员包计数；Buddy/Qoder = 剩余 > 0 的包数；CodeArts = 订购套餐 + 活动福利（剩余 > 0，与 KPI 口径一致）">
+                    积分包
+                  </th>
+                  <th className="whitespace-nowrap px-4 py-2 text-right">最近到期</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-left">状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
                 <tr key={r.key} className="row-hover border-t border-slate-200 dark:border-zinc-800">
                   <td className="px-4 py-2">
                     <Badge
@@ -500,6 +501,7 @@ export default function ExpiryTab({
               ))}
             </tbody>
           </table>
+          </div>
         </div>
       )}
 

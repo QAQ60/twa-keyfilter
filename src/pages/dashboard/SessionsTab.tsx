@@ -344,18 +344,18 @@ export default function SessionsTab({
             </span>
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-sm">
+            <table className={`w-full text-sm ${richColumns || showCacheCost ? 'min-w-[820px]' : 'min-w-[560px]'}`}>
               <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-zinc-900">
                 <tr>
                   {scope === 'qoder' && <th className="w-8" />}
-                  <th className="px-4 py-2 text-left">时间</th>
-                  <th className="px-4 py-2 text-left">账号</th>
-                  <th className="px-4 py-2 text-left">会话说明</th>
-                  <th className="px-4 py-2 text-left">模型</th>
-                  <th className="px-4 py-2 text-right">消耗积分</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-left">时间</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-left">账号</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-left">会话说明</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-left">模型</th>
+                  <th className="whitespace-nowrap px-4 py-2 text-right">消耗积分</th>
                   {richColumns && (
                     <th
-                      className="px-4 py-2 text-right"
+                      className="whitespace-nowrap px-4 py-2 text-right"
                       title="输入 / 输出 token（悬停查看精确值）"
                     >
                       Token (入/出)
@@ -364,12 +364,12 @@ export default function SessionsTab({
                   {showCacheCost && (
                     <>
                       <th
-                        className="px-4 py-2 text-right"
+                        className="whitespace-nowrap px-4 py-2 text-right"
                         title="缓存读 / 缓存写 token（悬停查看精确值）"
                       >
                         缓存 (读/写)
                       </th>
-                      <th className="px-4 py-2 text-right">费用</th>
+                      <th className="whitespace-nowrap px-4 py-2 text-right">费用</th>
                     </>
                   )}
                 </tr>

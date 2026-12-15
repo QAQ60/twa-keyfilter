@@ -253,16 +253,16 @@ export default function Checkin() {
               </button>
             )}
           </div>
-          <div className="rounded-lg border border-slate-200 dark:border-zinc-700">
-            <table className="w-full text-sm">
+          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-zinc-700">
+            <table className="w-full min-w-[520px] text-sm">
               <thead className="bg-slate-50 text-xs text-slate-500 dark:bg-zinc-900">
                 <tr>
                   {scope === 'selected' && <th className="w-8 px-3 py-1.5"></th>}
-                  <th className="px-3 py-1.5 text-left">账号</th>
-                  <th className="px-3 py-1.5 text-left">JWT</th>
-                  <th className="px-3 py-1.5 text-left">今日</th>
-                  <th className="px-3 py-1.5 text-left">冷却</th>
-                  <th className="px-3 py-1.5 text-right">签到积分</th>
+                  <th className="whitespace-nowrap px-3 py-1.5 text-left">账号</th>
+                  <th className="whitespace-nowrap px-3 py-1.5 text-left">JWT</th>
+                  <th className="whitespace-nowrap px-3 py-1.5 text-left">今日</th>
+                  <th className="whitespace-nowrap px-3 py-1.5 text-left">冷却</th>
+                  <th className="whitespace-nowrap px-3 py-1.5 text-right">签到积分</th>
                 </tr>
               </thead>
               <tbody>

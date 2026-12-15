@@ -233,16 +233,16 @@ export default function QoderCheckin() {
           </div>
           {accounts.length > 0 && !running && <span className="text-xs text-slate-400">已领账号自动跳过（幂等）</span>}
         </div>
-        <div className="rounded-lg border border-slate-200 dark:border-zinc-700">
-          <table className="w-full text-sm">
+        <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-zinc-700">
+          <table className="w-full min-w-[640px] text-sm">
             <thead className="bg-slate-50 text-xs text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-3 py-1.5 text-left">账号</th>
-                <th className="px-3 py-1.5 text-left">来源</th>
-                <th className="px-3 py-1.5 text-left">登录态</th>
-                <th className="px-3 py-1.5 text-left">签到状态</th>
-                <th className="px-3 py-1.5 text-right">今日获得</th>
-                <th className="px-3 py-1.5 text-right">可用总积分</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">账号</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">来源</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">登录态</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">签到状态</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-right">今日获得</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-right">可用总积分</th>
               </tr>
             </thead>
             <tbody>

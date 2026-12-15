@@ -438,16 +438,16 @@ export default function BuddyCheckin() {
         </div>
 
         {/* 参与签到的账号列表（账号 / 登录态 / 会员套餐 / 签到状态 / 获取积分 / 可用总积分） */}
-        <div className="rounded-lg border border-slate-200 dark:border-zinc-700">
-          <table className="w-full text-sm">
+        <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-zinc-700">
+          <table className="w-full min-w-[640px] text-sm">
             <thead className="bg-slate-50 text-xs text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-3 py-1.5 text-left">账号</th>
-                <th className="px-3 py-1.5 text-left">登录态</th>
-                <th className="px-3 py-1.5 text-left">会员套餐</th>
-                <th className="px-3 py-1.5 text-left">签到状态</th>
-                <th className="px-3 py-1.5 text-right">获取积分</th>
-                <th className="px-3 py-1.5 text-right">可用总积分</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">账号</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">登录态</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">会员套餐</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">签到状态</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-right">获取积分</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-right">可用总积分</th>
               </tr>
             </thead>
             <tbody>

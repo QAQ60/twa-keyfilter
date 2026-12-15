@@ -233,11 +233,11 @@ export default function BuddyAiCheckin() {
           <table className="w-full min-w-[680px] text-sm">
             <thead className="bg-slate-50 text-xs text-slate-500 dark:bg-zinc-900">
               <tr>
-                <th className="px-3 py-1.5 text-left">账号</th>
-                <th className="px-3 py-1.5 text-left">打卡状态</th>
-                <th className="px-3 py-1.5 text-left">完成时间</th>
-                <th className="px-3 py-1.5 text-right">获取积分</th>
-                <th className="px-3 py-1.5 text-right">可用总积分</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">账号</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">打卡状态</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-left">完成时间</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-right">获取积分</th>
+                <th className="whitespace-nowrap px-3 py-1.5 text-right">可用总积分</th>
               </tr>
             </thead>
             <tbody>
