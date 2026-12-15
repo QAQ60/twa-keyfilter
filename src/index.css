@@ -284,6 +284,12 @@ html.dark a:focus-visible {
   /* select 选项文本再长也不撑宽 */
   select { max-width: 100%; }
 
+  /* 弹窗内 flex-wrap 行的直接子项不得超出弹窗宽度（按钮组/筛选行兜底） */
+  .fixed.inset-0.z-50 .flex.flex-wrap > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
   /* 7) 弹窗内部纵向可滚，高度不超出视口 */
   .fixed.inset-0.z-50 {
     overflow-y: auto;

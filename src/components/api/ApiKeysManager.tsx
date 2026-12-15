@@ -585,7 +585,7 @@ export default function ApiKeysManager({
             onChange={(e) => setNewKeyLimit(parseInt(e.target.value) || 0)}
           />
         </div>
-        <div className="shrink-0">
+        <div className="w-full min-w-0 shrink-0 sm:w-auto">
           <label className="mb-1 block whitespace-nowrap text-xs text-slate-500 dark:text-zinc-400">
             资源池<span className="ml-1 font-normal text-slate-400">（优先走所选池）</span>
           </label>
