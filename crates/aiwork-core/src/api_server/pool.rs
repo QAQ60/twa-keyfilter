@@ -30,6 +30,12 @@ pub enum PoolStrategy {
     /// 有到期时间的账号恒排在无到期账号之前 → 单账号连吃上千请求、
     /// `credits_expire_at = None` 的账号永久排队（macOS 实测 3017:87:2:0）
     FairRotation,
+    /// 顺序（借鉴上游 qoder-trae-workbuddy-switch `PickMode::Sequential`）：
+    /// 粘住最近使用的账号，只有它不可用（冷却 / 限流 / 排除 / 在途满）才换下一个。
+    /// 与 FairRotation 相反，本档**不参与防惊群让位**——目的就是让同一账号连续服务，
+    /// 复用上游前缀缓存、降低 token 消耗。「顺序」按单调递增的选号序号（非池物理序）：
+    /// 冷启动取 uid 最小者，之后始终取「最近服务过」的账号。
+    Sequential,
 }
 
 impl PoolStrategy {
@@ -41,6 +47,7 @@ impl PoolStrategy {
             "weighted" => Self::Weighted,
             "p2c" => Self::P2C,
             "fair_rotation" | "fair" => Self::FairRotation,
+            "sequential" | "seq" => Self::Sequential,
             _ => Self::ExpireFirst,
         }
     }
@@ -98,6 +105,7 @@ impl PoolStrategy {
             Self::Weighted => "weighted",
             Self::P2C => "p2c",
             Self::FairRotation => "fair_rotation",
+            Self::Sequential => "sequential",
         }
     }
 }
@@ -139,6 +147,16 @@ struct FairState {
     /// 上次观察到的余额（差分基线）
     last_balance: HashMap<String, f64>,
     /// 账号最近一次被选中的序号（同份额时序号最小者优先 = 轮转）
+    last_seq: HashMap<String, u64>,
+}
+
+/// 顺序策略运行态（仅 Sequential 使用）：与 FairState 账本隔离，
+/// 互不干扰；池条目全量重建（sync_from_*）不丢历史序号。
+#[derive(Default)]
+struct SequentialState {
+    /// 单调递增选号序号（与系统时钟无关，不受时间回拨影响）
+    seq: u64,
+    /// uid → 最近一次服务序号；从未服务的账号 = 0，并列时 uid 升序
     last_seq: HashMap<String, u64>,
 }
 
@@ -317,6 +335,8 @@ pub struct ApiPool {
     /// 公平轮转运行态（PR #187）：仅 FairRotation 策略读写；
     /// 其余策略不触碰（零开销）
     fair: Mutex<FairState>,
+    /// 顺序策略运行态：仅 Sequential 读写，与 fair 账本隔离
+    sequential: Mutex<SequentialState>,
     /// 预估逼近保留阈值时的主动余额刷新钩子（do_start 按池注册对应刷新 impl，
     /// 体内自行异步执行）；None = 未注册（测试/未启动），maybe_trigger 不触发
     credit_refresh_hook: Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
@@ -340,6 +360,7 @@ impl ApiPool {
             reserve_credits: std::sync::atomic::AtomicU64::new(0.0f64.to_bits()),
             log_ctx: Mutex::new(None),
             fair: Mutex::new(FairState::default()),
+            sequential: Mutex::new(SequentialState::default()),
             credit_refresh_hook: Mutex::new(None),
             last_credit_refresh_at: std::sync::atomic::AtomicI64::new(0),
         }
@@ -525,6 +546,40 @@ impl ApiPool {
         *fair.score.entry(uid.to_string()).or_insert(0.0) += 1.0 / weight;
     }
 
+    /// 顺序取号：候选内「最近服务过」的账号优先；从未服务过（序号 0）并列时
+    /// uid 升序（冷启动行为确定，不依赖 HashMap 迭代序）。本方法不做防惊群让位，
+    /// 也不看积分/到期——那些是候选资格过滤的职责，策略只决定「在合格候选里挑谁」。
+    fn pick_sequential<'e>(&self, candidates: &[&'e PoolEntry]) -> Option<&'e PoolEntry> {
+        if candidates.is_empty() {
+            return None;
+        }
+        let state = safe_lock(&self.sequential);
+        let mut best: Option<&PoolEntry> = None;
+        for e in candidates {
+            let take = match best {
+                None => true,
+                Some(b) => {
+                    let sb = state.last_seq.get(b.uid.as_str()).copied().unwrap_or(0);
+                    let se = state.last_seq.get(e.uid.as_str()).copied().unwrap_or(0);
+                    se > sb || (se == sb && e.uid < b.uid)
+                }
+            };
+            if take {
+                best = Some(e);
+            }
+        }
+        best
+    }
+
+    /// 顺序记账：给最终服务者的序号打单调递增时间戳（与 FairState 账本隔离）。
+    /// 调用点与 record_fair_pick 一致（主取号 / 粘性让位 / touch_last_used）。
+    fn record_sequential_pick(&self, uid: &str) {
+        let mut state = safe_lock(&self.sequential);
+        let seq = state.seq.wrapping_add(1);
+        state.seq = seq;
+        state.last_seq.insert(uid.to_string(), seq);
+    }
+
     /// 更新账号 last_used（PR #187 审查修复）：粘性直连/专一锁定等服务路径
     /// 不经过主取号流程的 last_used 更新点，需单独记录；缺失会导致活跃粘性
     /// 账号 last_used 恒为 0 → pick_fair 饥饿首键恒判 starving，
@@ -543,13 +598,18 @@ impl ApiPool {
                 e.reqs_since_snapshot = e.reqs_since_snapshot.saturating_add(1);
             }
         }
+        // 顺序策略的粘性直连/专一锁定也要推进「最近服务账号」序号，否则
+        // 会话粘性路径持续服务的账号在顺序账本里恒为 0，会被冷账号抢走。
+        if *safe_lock(&self.strategy) == PoolStrategy::Sequential {
+            self.record_sequential_pick(uid);
+        }
         // 预估逼近触发检查：锁外调用（maybe_trigger 自取 entries 锁；
         // 本方法前置条件即「调用方未持 entries 锁」，无重入风险）
         self.maybe_trigger_credit_refresh();
     }
 
     /// 按当前策略取候选（pick_by_strategy 的方法封装）：
-    /// FairRotation 走实例方法（需要 fair/inflight 状态），其余委托纯函数。
+    /// FairRotation / Sequential 走实例方法（需要各自的运行态账本），其余委托纯函数。
     /// 三处主取号路径统一经此入口，保证策略分发与防御性回退单点收口。
     /// 返回值生命周期绑定元素借用而非切片借用：调用方在 if 表达式内联传
     /// 临时 Vec（防惊群让位路径）时切片本身语句末即释放，元素借用仍有效
@@ -563,6 +623,7 @@ impl ApiPool {
     ) -> Option<&'e PoolEntry> {
         match strategy {
             PoolStrategy::FairRotation => self.pick_fair(idle, now),
+            PoolStrategy::Sequential => self.pick_sequential(idle),
             _ => pick_by_strategy(idle, strategy, rand_seed, now, inflight),
         }
     }
@@ -1168,10 +1229,15 @@ impl ApiPool {
         // 防惊群：100ms 内重复选中同一 uid 且还有其他候选 → 让位（T2.2）；
         // 全 busy 降级路径不参与——min(inflight) 本身即负载分散，策略让位反而
         // 会破坏「取在途最小者」语义（F-77）。
-        // FairRotation 也不参与（PR #187 移植审查修复）：严格轮转/加权份额本身
+        // FairRotation 不参与（PR #187 移植审查修复）：严格轮转/加权份额本身
         // 就是防热点的，连选是权重份额的正常表现；若参与让位，权重 2 的账号
-        // 每次连选都被改派 → 实际服务比被拉回 1:1，加权公平完全失效
-        if !busy_fallback && cands.len() > 1 && strategy != PoolStrategy::FairRotation {
+        // 每次连选都被改派 → 实际服务比被拉回 1:1，加权公平完全失效。
+        // Sequential 也不参与：本档目的就是连续复用同一账号的 KV 前缀缓存，
+        // 与「防惊群」语义直接冲突。
+        if !busy_fallback
+            && cands.len() > 1
+            && !matches!(strategy, PoolStrategy::FairRotation | PoolStrategy::Sequential)
+        {
             let mut recent = safe_lock(&self.recent_pick);
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1239,6 +1305,9 @@ impl ApiPool {
         // 都可能改选——仅对最终确定服务的账号记 `1/权重` 基准成本与取号序号
         if strategy == PoolStrategy::FairRotation {
             self.record_fair_pick(&account.uid, now);
+        }
+        if strategy == PoolStrategy::Sequential {
+            self.record_sequential_pick(&account.uid);
         }
         // 预估逼近触发检查（2026-11-22）：取号成功同样可能正逼近保留线（预估
         // 已低于但未跌破 reserve 的窗口），节流触发主动余额刷新；锁外调用
@@ -1378,6 +1447,9 @@ impl ApiPool {
         // 口径与主取号路径一致（见 pick_excluding_constrained_ev 同名注释）
         if strategy == PoolStrategy::FairRotation {
             self.record_fair_pick(&account.uid, now);
+        }
+        if strategy == PoolStrategy::Sequential {
+            self.record_sequential_pick(&account.uid);
         }
         // 预估逼近触发检查（2026-11-23 覆盖缺口修复）：busy 让位改选同样可能
         // 逼近保留线，与主取号成功路径口径一致；锁外调用
@@ -2179,6 +2251,14 @@ fn pick_by_strategy<'a>(
             // 正常经 pick_candidates 分流不会走到这里；纯函数兜底退化为三因子
             // 加权随机，保证语义不坍缩为 expire_first 的确定性硬排序
             pick_weighted(cands, rand_seed, now, inflight)
+        }
+        PoolStrategy::Sequential => {
+            // 防御性回退：正常经 pick_candidates 走实例账本；此处按 last_used
+            // 近似「最近服务者」，不依赖时钟序号也不坍缩为 expire_first 硬排序
+            cands
+                .iter()
+                .copied()
+                .min_by(|a, b| b.last_used.cmp(&a.last_used).then_with(|| a.uid.cmp(&b.uid)))
         }
         PoolStrategy::ExpireFirst => cands.iter().copied().min_by(|a, b| {
             // 有过期时间者优先（现状语义）→ 更早过期优先 → 平手积分多者优先
@@ -3151,6 +3231,45 @@ mod tests {
         pool.update_credits_snapshot(&m);
         assert!(pool.has_selectable_in(Some(&uid_a), false));
         assert!(pool.pick_by_uid("uid_a", false).is_some());
+    }
+
+    #[test]
+    fn sequential_parse_as_str_roundtrip() {
+        assert_eq!(PoolStrategy::parse("sequential"), PoolStrategy::Sequential);
+        assert_eq!(PoolStrategy::parse("seq"), PoolStrategy::Sequential);
+        assert_eq!(PoolStrategy::Sequential.as_str(), "sequential");
+        assert_eq!(
+            PoolStrategy::parse(PoolStrategy::Sequential.as_str()),
+            PoolStrategy::Sequential
+        );
+    }
+
+    #[test]
+    fn sequential_sticks_until_candidate_unavailable() {
+        let pool = build_pool(&[("uid_a", 100.0, 0), ("uid_b", 100.0, 0)]);
+        pool.set_strategy(PoolStrategy::Sequential);
+        let pick = || {
+            pool.pick_excluding_constrained_ev(&HashSet::new(), None, None, true)
+                .expect("池内应有健康账号")
+                .0
+                .uid
+        };
+        // 冷启动取 uid 最小值并连续粘住（含 100ms 内的防惊群窗口）
+        let first = pick();
+        assert_eq!(first, "uid_a");
+        assert_eq!(pick(), first);
+        assert_eq!(pick(), first);
+        // 当前账号不可用 → 换另一个；即便原账号恢复，也继续粘住新服务者
+        {
+            let mut entries = safe_lock(&pool.entries);
+            entries.get_mut(&first).unwrap().disabled = true;
+        }
+        assert_eq!(pick(), "uid_b");
+        {
+            let mut entries = safe_lock(&pool.entries);
+            entries.get_mut(&first).unwrap().disabled = false;
+        }
+        assert_eq!(pick(), "uid_b");
     }
 
     #[test]

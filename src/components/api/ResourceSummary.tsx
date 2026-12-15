@@ -66,6 +66,7 @@ const STRATEGY_LABELS: Record<string, string> = {
   weighted: '三因子加权随机',
   p2c: 'P2C 随机二选一',
   fair_rotation: '加权公平轮转',
+  sequential: '顺序（粘住账号，限流才换）',
 };
 
 const selectCls =
