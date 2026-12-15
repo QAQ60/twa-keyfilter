@@ -394,6 +394,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       unauthorizedBound = true;
       window.addEventListener(UNAUTHORIZED_EVENT, () => get().resetAuth());
     }
+    // 无会话标记时直接停登录页：避免每次冷启动都发一个必然 401 的 settings_get
+    // （HttpOnly cookie 读不到，标记由登录页在成功后写入，有效期与服务端一致）
+    if (!document.cookie.split('; ').some((c) => c.startsWith('aiwork_ui_authed=1'))) {
+      set({ authed: false, ready: true });
+      return;
+    }
     // 登录探测：settings_get 需鉴权，401 → 停在登录页等待用户输入 token
     try {
       const settings = await api.misc.settingsGet();
@@ -456,6 +462,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   resetAuth: () => {
     unsubs.forEach((fn) => fn());
     unsubs = [];
+    document.cookie = 'aiwork_ui_authed=; Path=/; Max-Age=0; SameSite=Lax';
     clearCheckinWatchdog();
     clearQoderCheckinWatchdog();
     // 保留 ready 与主题等本地态；数据清空防止串号

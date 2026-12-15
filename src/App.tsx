@@ -1,41 +1,43 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Menu } from 'lucide-react';
 import Sidebar from './components/Sidebar';
 import Toaster from './components/Toaster';
 import { useAppStore } from './store';
 import { resolveTheme } from './lib/themes';
 import Login from './pages/Login';
-import Dashboard from './pages/Dashboard';
-import Accounts from './pages/Accounts';
-import Checkin from './pages/Checkin';
-import Logs from './pages/Logs';
-import Settings from './pages/Settings';
-import ApiService from './pages/ApiService';
-import BuddyOverview from './pages/buddy/BuddyOverview';
-import BuddyAccounts from './pages/buddy/BuddyAccounts';
-import BuddyCheckin from './pages/buddy/BuddyCheckin';
-// 积分看板（credits-dashboard-plan.md；平台拆分）：同一组件按 platform 渲染
-// Trae 页（credits 视图，替换原 pages/Credits.tsx）与 Buddy 页（buddy-credits 视图）
-import CreditsDashboard from './pages/dashboard/Dashboard';
-import BuddyApiService from './pages/buddy/BuddyApiService';
-import BuddySettings from './pages/buddy/BuddySettings';
-import QoderOverview from './pages/qoder/QoderOverview';
-import QoderAccounts from './pages/qoder/QoderAccounts';
-import QoderCheckin from './pages/qoder/QoderCheckin';
-import QoderApiService from './pages/qoder/QoderApiService';
-import QoderSettings from './pages/qoder/QoderSettings';
-import CodeArtsOverview from './pages/codearts/CodeArtsOverview';
-import CodeArtsAccounts from './pages/codearts/CodeArtsAccounts';
-import CodeArtsCheckin from './pages/codearts/CodeArtsCheckin';
-import CodeArtsApiService from './pages/codearts/CodeArtsApiService';
-import CodeArtsSettings from './pages/codearts/CodeArtsSettings';
-import BuddyAiOverview from './pages/buddyai/BuddyAiOverview';
-import BuddyAiAccounts from './pages/buddyai/BuddyAiAccounts';
-import BuddyAiCheckin from './pages/buddyai/BuddyAiCheckin';
-import BuddyAiCredits from './pages/buddyai/BuddyAiCredits';
-import BuddyAiApiService from './pages/buddyai/BuddyAiApiService';
-import BuddyAiSettings from './pages/buddyai/BuddyAiSettings';
-import ApiManagerModal from './components/api/ApiManagerModal';
+
+// 首屏只加载登录页/外壳；业务页按路由懒加载，避免一次性下载全部平台bundle。
+// 积分看板：同一组件按 platform 参数分别渲染 Trae / Buddy / Qoder / CodeArts。
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const Accounts = lazy(() => import('./pages/Accounts'));
+const Checkin = lazy(() => import('./pages/Checkin'));
+const Logs = lazy(() => import('./pages/Logs'));
+const Settings = lazy(() => import('./pages/Settings'));
+const ApiService = lazy(() => import('./pages/ApiService'));
+const CreditsDashboard = lazy(() => import('./pages/dashboard/Dashboard'));
+const BuddyOverview = lazy(() => import('./pages/buddy/BuddyOverview'));
+const BuddyAccounts = lazy(() => import('./pages/buddy/BuddyAccounts'));
+const BuddyCheckin = lazy(() => import('./pages/buddy/BuddyCheckin'));
+const BuddyApiService = lazy(() => import('./pages/buddy/BuddyApiService'));
+const BuddySettings = lazy(() => import('./pages/buddy/BuddySettings'));
+const QoderOverview = lazy(() => import('./pages/qoder/QoderOverview'));
+const QoderAccounts = lazy(() => import('./pages/qoder/QoderAccounts'));
+const QoderCheckin = lazy(() => import('./pages/qoder/QoderCheckin'));
+const QoderApiService = lazy(() => import('./pages/qoder/QoderApiService'));
+const QoderSettings = lazy(() => import('./pages/qoder/QoderSettings'));
+const CodeArtsOverview = lazy(() => import('./pages/codearts/CodeArtsOverview'));
+const CodeArtsAccounts = lazy(() => import('./pages/codearts/CodeArtsAccounts'));
+const CodeArtsCheckin = lazy(() => import('./pages/codearts/CodeArtsCheckin'));
+const CodeArtsApiService = lazy(() => import('./pages/codearts/CodeArtsApiService'));
+const CodeArtsSettings = lazy(() => import('./pages/codearts/CodeArtsSettings'));
+const BuddyAiOverview = lazy(() => import('./pages/buddyai/BuddyAiOverview'));
+const BuddyAiAccounts = lazy(() => import('./pages/buddyai/BuddyAiAccounts'));
+const BuddyAiCheckin = lazy(() => import('./pages/buddyai/BuddyAiCheckin'));
+const BuddyAiCredits = lazy(() => import('./pages/buddyai/BuddyAiCredits'));
+const BuddyAiApiService = lazy(() => import('./pages/buddyai/BuddyAiApiService'));
+const BuddyAiSettings = lazy(() => import('./pages/buddyai/BuddyAiSettings'));
+// API 管理弹窗较大，仅在打开时加载
+const ApiManagerModal = lazy(() => import('./components/api/ApiManagerModal'));
 
 function renderView(view: string) {
   switch (view) {
@@ -115,6 +117,7 @@ export default function App() {
   const ready = useAppStore((s) => s.ready);
   const authed = useAppStore((s) => s.authed);
   const settings = useAppStore((s) => s.settings);
+  const showApiManager = useAppStore((s) => s.showApiManager);
 
   // 移动端抽屉：窄屏侧栏默认收起，汉堡按钮展开（md 及以上恒为常驻侧栏）
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -196,13 +199,21 @@ export default function App() {
             </div>
           )}
           <main className="relative flex min-w-0 flex-1 flex-col">
-            <div className="relative min-h-0 flex-1 overflow-auto p-5 pt-16 md:pt-5">{renderView(view)}</div>
+            <div className="relative min-h-0 flex-1 overflow-auto p-5 pt-16 md:pt-5">
+              <Suspense fallback={<div className="flex h-40 items-center justify-center text-sm text-slate-400">页面加载中…</div>}>
+                {renderView(view)}
+              </Suspense>
+            </div>
           </main>
         </div>
       </div>
       <Toaster />
       {/* 全局 API 管理弹窗（任意 activeApp 视图均可打开，unified-api-gateway-design §5.2） */}
-      <ApiManagerModal />
+      {showApiManager && (
+        <Suspense fallback={null}>
+          <ApiManagerModal />
+        </Suspense>
+      )}
     </div>
   );
 }

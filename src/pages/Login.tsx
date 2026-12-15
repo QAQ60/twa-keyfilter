@@ -24,6 +24,9 @@ export default function Login() {
     setErr(null);
     try {
       await login(t);
+      // 会话标记：HttpOnly 的 aiwork_admin cookie JS 读不到，登录后写一个可探针，
+      // 让下次启动跳过必然 401 的 settings_get 探测（减少控制台噪音）。
+      document.cookie = 'aiwork_ui_authed=1; Path=/; Max-Age=604800; SameSite=Lax';
       useAppStore.setState({ authed: true });
       await afterLogin();
     } catch (e2) {
